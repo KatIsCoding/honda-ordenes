@@ -1,10 +1,10 @@
 import React, { useState, useCallback, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
   Plus,
   FileText,
   Image,
   ChevronDown,
-  ChevronRight,
   Search,
   X,
   Trash2,
@@ -14,6 +14,7 @@ import {
   Check,
   AlertTriangle,
   Clock,
+  Camera,
 } from "lucide-react";
 import { ImageViewer } from "./ImageViewer";
 import type { Factura } from "../types";
@@ -26,9 +27,24 @@ interface DashboardProps {
   onDeleteFactura: (numeroFactura: string) => void;
 }
 
-export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardProps) {
+interface TaskInfo {
+  facturaId: string;
+  status: "queued" | "running" | "done" | "cancelled";
+  orders: {
+    orderId: string;
+    numeroOrden: string;
+    status: OrderStatus;
+    error?: string;
+  }[];
+}
+
+export function Dashboard({
+  facturas,
+  onNewUpload,
+  onDeleteFactura,
+}: DashboardProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(
-    new Set(facturas.slice(0, 1).map((f) => f.numeroFactura))
+    new Set(facturas.slice(0, 1).map((f) => f.numeroFactura)),
   );
   const [search, setSearch] = useState("");
   const [lightbox, setLightbox] = useState<string | null>(null);
@@ -36,65 +52,84 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
 
   // Execution state: facturaId -> { running, queued, orderStatuses }
   const [executing, setExecuting] = useState<
-    Record<string, { running: boolean; queued: boolean; statuses: Record<string, OrderStatus> }>
+    Record<
+      string,
+      { running: boolean; queued: boolean; statuses: Record<string, OrderStatus> }
+    >
   >({});
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoExpandedRef = useRef(facturas.length > 0);
 
-  // Poll task status from backend
-  const pollTasks = useCallback(async () => {
+  // Expand the first invoice once it arrives asynchronously.
+  useEffect(() => {
+    if (autoExpandedRef.current) return;
+    if (facturas.length > 0) {
+      autoExpandedRef.current = true;
+      setExpandedIds((prev) =>
+        prev.size > 0 ? prev : new Set([facturas[0]!.numeroFactura]),
+      );
+    }
+  }, [facturas]);
+
+  const stopPolling = useCallback(() => {
+    if (pollingRef.current) {
+      clearInterval(pollingRef.current);
+      pollingRef.current = null;
+    }
+  }, []);
+
+  // Poll task status from backend. Returns whether active tasks remain.
+  const pollTasks = useCallback(async (): Promise<boolean> => {
     try {
       const res = await fetch("/api/tasks");
-      if (!res.ok) return;
-      const tasks: {
-        facturaId: string;
-        status: "queued" | "running" | "done" | "cancelled";
-        orders: { orderId: string; numeroOrden: string; status: OrderStatus; error?: string }[];
-      }[] = await res.json();
+      if (!res.ok) return false;
+      const tasks = (await res.json()) as TaskInfo[];
 
-      setExecuting((prev) => {
-        const next: typeof prev = {};
-        for (const task of tasks) {
-          const statuses: Record<string, OrderStatus> = {};
-          for (const order of task.orders) {
-            statuses[order.orderId] = order.status;
-          }
-          next[task.facturaId] = {
-            running: task.status === "queued" || task.status === "running",
-            queued: task.status === "queued",
-            statuses,
-          };
+      let hasActive = false;
+      const next: Record<
+        string,
+        { running: boolean; queued: boolean; statuses: Record<string, OrderStatus> }
+      > = {};
+      for (const task of tasks) {
+        const statuses: Record<string, OrderStatus> = {};
+        for (const order of task.orders) {
+          statuses[order.orderId] = order.status;
         }
-        return next;
-      });
-
-      // Stop polling if no active tasks
-      const hasActive = tasks.some((t) => t.status === "queued" || t.status === "running");
-      if (!hasActive && pollingRef.current) {
-        clearInterval(pollingRef.current);
-        pollingRef.current = null;
+        const active = task.status === "queued" || task.status === "running";
+        if (active) hasActive = true;
+        next[task.facturaId] = {
+          running: active,
+          queued: task.status === "queued",
+          statuses,
+        };
       }
-    } catch {}
-  }, []);
+      setExecuting(next);
+
+      if (!hasActive) stopPolling();
+      return hasActive;
+    } catch {
+      return false;
+    }
+  }, [stopPolling]);
 
   const startPolling = useCallback(() => {
     if (pollingRef.current) return;
-    pollingRef.current = setInterval(pollTasks, 1500);
+    pollingRef.current = setInterval(() => {
+      void pollTasks();
+    }, 1500);
   }, [pollTasks]);
 
-  // On mount, check for existing tasks
+  // On mount, check for existing tasks and resume polling if any are active.
   useEffect(() => {
-    pollTasks().then(() => {
-      // If there are active tasks, start polling
-      setExecuting((prev) => {
-        const hasActive = Object.values(prev).some((e) => e.running);
-        if (hasActive) startPolling();
-        return prev;
-      });
+    let cancelled = false;
+    void pollTasks().then((hasActive) => {
+      if (!cancelled && hasActive) startPolling();
     });
     return () => {
-      if (pollingRef.current) clearInterval(pollingRef.current);
+      cancelled = true;
+      stopPolling();
     };
-  }, [pollTasks, startPolling]);
+  }, [pollTasks, startPolling, stopPolling]);
 
   const toggle = (id: string) => {
     setExpandedIds((prev) => {
@@ -105,41 +140,55 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
     });
   };
 
-  const executeFactura = useCallback(async (factura: Factura) => {
-    const numFactura = factura.numeroFactura;
+  const executeFactura = useCallback(
+    async (factura: Factura) => {
+      const numFactura = factura.numeroFactura;
 
-    // Initialize optimistically
-    const initialStatuses: Record<string, OrderStatus> = {};
-    for (const img of factura.images) {
-      initialStatuses[img.id] = "idle";
-    }
-    setExecuting((prev) => ({
-      ...prev,
-      [numFactura]: { running: true, queued: true, statuses: initialStatuses },
-    }));
+      // Initialize optimistically
+      const initialStatuses: Record<string, OrderStatus> = {};
+      for (const img of factura.images) {
+        initialStatuses[img.id] = "idle";
+      }
+      setExecuting((prev) => ({
+        ...prev,
+        [numFactura]: { running: true, queued: true, statuses: initialStatuses },
+      }));
 
-    setExpandedIds((prev) => new Set([...prev, numFactura]));
+      setExpandedIds((prev) => new Set([...prev, numFactura]));
 
-    try {
-      await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, { method: "POST" });
-    } catch {}
+      try {
+        await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, {
+          method: "POST",
+        });
+      } catch {
+        // Polling handles the rest.
+      }
 
-    startPolling();
-  }, [startPolling]);
+      startPolling();
+    },
+    [startPolling],
+  );
 
-  const stopFactura = useCallback(async (numFactura: string) => {
-    try {
-      await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, { method: "DELETE" });
-    } catch {}
-    pollTasks();
-  }, [pollTasks]);
+  const stopFactura = useCallback(
+    async (numFactura: string) => {
+      try {
+        await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, {
+          method: "DELETE",
+        });
+      } catch {
+        // Ignore network errors; refresh state below.
+      }
+      void pollTasks();
+    },
+    [pollTasks],
+  );
 
   const filtered = facturas.filter(
     (f) =>
       f.numeroFactura.toLowerCase().includes(search.toLowerCase()) ||
       f.images.some((img) =>
-        img.numeroOrden.toLowerCase().includes(search.toLowerCase())
-      )
+        img.numeroOrden.toLowerCase().includes(search.toLowerCase()),
+      ),
   );
 
   const totalImages = facturas.reduce((acc, f) => acc + f.images.length, 0);
@@ -159,7 +208,12 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
   const isFacturaDone = (facturaId: string): boolean => {
     const exec = executing[facturaId];
     if (!exec) return false;
-    return !exec.running && Object.values(exec.statuses).every((s) => s === "complete" || s === "error");
+    return (
+      !exec.running &&
+      Object.values(exec.statuses).every(
+        (s) => s === "complete" || s === "error",
+      )
+    );
   };
 
   const facturaHasErrors = (facturaId: string): boolean => {
@@ -169,149 +223,64 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
   };
 
   return (
-    <div className="animate-fade-up" style={{ maxWidth: 960, margin: "0 auto" }}>
-      {/* Header row */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          marginBottom: 40,
-          flexWrap: "wrap",
-          gap: 20,
-        }}
-      >
-        <div>
-          <h2
-            style={{
-              fontFamily: "var(--font-display)",
-              fontSize: 32,
-              fontWeight: 700,
-              margin: 0,
-              letterSpacing: "-0.02em",
-            }}
+    <div className="dashboard-view page animate-fade-up">
+      <header className="page-head dashboard-head">
+        <div className="dashboard-title-row">
+          <div>
+            <p className="eyebrow">Panel</p>
+            <h1 className="page-title">Facturas</h1>
+            <p className="page-sub">
+              {facturas.length} factura{facturas.length !== 1 ? "s" : ""} —{" "}
+              {totalImages} imagen{totalImages !== 1 ? "es" : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary dashboard-new-btn"
+            onClick={onNewUpload}
           >
-            Facturas
-          </h2>
-          <p style={{ color: "var(--chalk-dim)", marginTop: 8, fontSize: 15 }}>
-            {facturas.length} factura{facturas.length !== 1 ? "s" : ""} —{" "}
-            {totalImages} imagen{totalImages !== 1 ? "es" : ""}
-          </p>
+            <Plus size={18} />
+            Nueva factura
+          </button>
         </div>
+      </header>
 
-        <button
-          onClick={onNewUpload}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "10px 20px",
-            fontSize: 14,
-            fontWeight: 600,
-            fontFamily: "var(--font-display)",
-            background: "var(--amber)",
-            color: "var(--ink)",
-            border: "none",
-            borderRadius: 8,
-            cursor: "pointer",
-            transition: "background 0.2s",
-          }}
-          onMouseEnter={(e) =>
-            (e.currentTarget.style.background = "var(--amber-light)")
-          }
-          onMouseLeave={(e) =>
-            (e.currentTarget.style.background = "var(--amber)")
-          }
-        >
-          <Plus size={18} />
-          Nueva factura
-        </button>
-      </div>
-
-      {/* Search */}
       {facturas.length > 0 && (
-        <div
-          className="delay-1 animate-fade-up"
-          style={{ position: "relative", marginBottom: 28 }}
-        >
-          <Search
-            size={16}
-            style={{
-              position: "absolute",
-              left: 14,
-              top: "50%",
-              transform: "translateY(-50%)",
-              color: "var(--chalk-muted)",
-            }}
-          />
+        <div className="search-wrap animate-fade-up delay-1">
+          <Search size={16} className="search-icon" />
           <input
             type="text"
+            className="input search-input"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(event) => setSearch(event.target.value)}
             placeholder="Buscar por factura u orden..."
-            style={{
-              width: "100%",
-              padding: "12px 14px 12px 40px",
-              fontSize: 14,
-              fontFamily: "var(--font-mono)",
-              background: "var(--paper)",
-              border: "1px solid var(--paper-lighter)",
-              borderRadius: 8,
-              color: "var(--chalk)",
-              outline: "none",
-              transition: "border-color 0.2s, box-shadow 0.2s",
-            }}
-            onFocus={(e) => {
-              e.target.style.borderColor = "var(--amber)";
-              e.target.style.boxShadow = "0 0 0 3px var(--amber-glow)";
-            }}
-            onBlur={(e) => {
-              e.target.style.borderColor = "var(--paper-lighter)";
-              e.target.style.boxShadow = "none";
-            }}
+            autoComplete="off"
+            enterKeyHint="search"
           />
         </div>
       )}
 
-      {/* Empty state */}
       {facturas.length === 0 && (
-        <div
-          style={{
-            textAlign: "center",
-            padding: "80px 24px",
-            background: "var(--paper)",
-            borderRadius: 12,
-            border: "1px dashed var(--paper-lighter)",
-          }}
-        >
-          <FileText
-            size={48}
-            style={{ color: "var(--chalk-muted)", marginBottom: 16 }}
-          />
-          <p
-            style={{
-              fontSize: 18,
-              fontWeight: 500,
-              color: "var(--chalk)",
-              margin: "0 0 8px",
-            }}
-          >
-            Sin facturas
+        <div className="empty-state animate-fade-up delay-1">
+          <div className="empty-icon">
+            <FileText size={34} />
+          </div>
+          <p className="empty-title">Sin facturas</p>
+          <p className="empty-sub">
+            Escanea la primera orden y asigna sus números para comenzar.
           </p>
-          <p
-            style={{
-              fontSize: 14,
-              color: "var(--chalk-muted)",
-              margin: 0,
-            }}
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onNewUpload}
           >
-            Sube imágenes y asigna órdenes para comenzar.
-          </p>
+            <Camera size={18} />
+            Escanear primera orden
+          </button>
         </div>
       )}
 
-      {/* Factura list */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="factura-list">
         {filtered.map((factura, fi) => {
           const isExpanded = expandedIds.has(factura.numeroFactura);
           const running = isFacturaRunning(factura.numeroFactura);
@@ -319,412 +288,168 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
           const done = isFacturaDone(factura.numeroFactura);
           const hasErrors = facturaHasErrors(factura.numeroFactura);
           return (
-            <div
+            <article
               key={factura.numeroFactura}
-              className="animate-fade-up"
-              style={{
-                background: "var(--paper)",
-                borderRadius: 12,
-                border: `1px solid ${queued ? "rgb(147, 130, 220)" : running ? "var(--amber)" : "var(--paper-lighter)"}`,
-                overflow: "hidden",
-                animationDelay: `${fi * 0.06}s`,
-                opacity: 0,
-                animationFillMode: "forwards",
-                transition: "border-color 0.3s",
-              }}
+              className={`factura-card animate-fade-up ${
+                queued ? "is-queued" : running ? "is-running" : ""
+              }`}
+              style={{ animationDelay: `${fi * 0.05}s` }}
             >
-              {/* Factura header */}
-              <button
-                onClick={() => toggle(factura.numeroFactura)}
-                style={{
-                  width: "100%",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 14,
-                  padding: "18px 20px",
-                  background: "none",
-                  border: "none",
-                  cursor: "pointer",
-                  textAlign: "left",
-                  transition: "background 0.15s",
-                }}
-                onMouseEnter={(e) =>
-                  (e.currentTarget.style.background = "var(--paper-light)")
-                }
-                onMouseLeave={(e) =>
-                  (e.currentTarget.style.background = "transparent")
-                }
-              >
-                <div
-                  style={{
-                    width: 36,
-                    height: 36,
-                    borderRadius: 8,
-                    background: "var(--amber-glow)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
+              <div className="factura-head">
+                <button
+                  type="button"
+                  className="factura-toggle"
+                  onClick={() => toggle(factura.numeroFactura)}
+                  aria-expanded={isExpanded}
                 >
-                  <FileText size={18} style={{ color: "var(--amber)" }} />
-                </div>
+                  <span className="factura-icon">
+                    <FileText size={18} />
+                  </span>
 
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <p
-                      style={{
-                        fontSize: 16,
-                        fontWeight: 600,
-                        fontFamily: "var(--font-mono)",
-                        color: "var(--chalk)",
-                        margin: 0,
-                      }}
-                    >
-                      {factura.numeroFactura}
-                    </p>
-                    {queued ? (
-                      <Clock size={14} style={{ color: "rgb(147, 130, 220)", flexShrink: 0 }} />
-                    ) : running ? (
-                      <Loader2 size={14} className="animate-spin" style={{ color: "var(--amber)", flexShrink: 0 }} />
-                    ) : done ? (
-                      hasErrors ? (
-                        <AlertTriangle size={14} style={{ color: "var(--rust)", flexShrink: 0 }} />
-                      ) : (
-                        <Check size={14} style={{ color: "var(--success)", flexShrink: 0 }} />
-                      )
-                    ) : null}
-                  </div>
-                  <p
-                    style={{
-                      fontSize: 12,
-                      color: "var(--chalk-muted)",
-                      margin: "2px 0 0",
+                  <span className="factura-title-wrap">
+                    <span className="factura-title-row">
+                      <span className="factura-number">
+                        {factura.numeroFactura}
+                      </span>
+                      {queued ? (
+                        <Clock size={14} className="status-icon is-queued" />
+                      ) : running ? (
+                        <Loader2
+                          size={14}
+                          className="animate-spin status-icon is-running"
+                        />
+                      ) : done ? (
+                        hasErrors ? (
+                          <AlertTriangle
+                            size={14}
+                            className="status-icon is-error"
+                          />
+                        ) : (
+                          <Check
+                            size={14}
+                            className="status-icon is-complete"
+                          />
+                        )
+                      ) : null}
+                    </span>
+                    <span className="factura-meta">
+                      {factura.images.length} imagen
+                      {factura.images.length !== 1 ? "es" : ""} —{" "}
+                      {new Date(factura.createdAt).toLocaleDateString("es-MX", {
+                        day: "numeric",
+                        month: "short",
+                        year: "numeric",
+                      })}
+                    </span>
+                  </span>
+
+                  <span className="factura-badges">
+                    {factura.images.slice(0, 4).map((img) => (
+                      <span key={img.id} className="badge badge-muted">
+                        {img.numeroOrden}
+                      </span>
+                    ))}
+                    {factura.images.length > 4 && (
+                      <span className="badge badge-muted">
+                        +{factura.images.length - 4}
+                      </span>
+                    )}
+                  </span>
+
+                  <ChevronDown
+                    size={18}
+                    className={`factura-chevron ${
+                      isExpanded ? "is-open" : ""
+                    }`}
+                  />
+                </button>
+
+                <div className="factura-actions">
+                  <button
+                    type="button"
+                    className={`icon-action-btn factura-run-btn ${
+                      running || queued ? "is-stop" : ""
+                    }`}
+                    title={running || queued ? "Detener" : "Ejecutar"}
+                    aria-label={
+                      running || queued
+                        ? "Detener procesamiento"
+                        : "Ejecutar factura"
+                    }
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (running || queued) {
+                        void stopFactura(factura.numeroFactura);
+                      } else {
+                        void executeFactura(factura);
+                      }
                     }}
                   >
-                    {factura.images.length} imagen
-                    {factura.images.length !== 1 ? "es" : ""} —{" "}
-                    {new Date(factura.createdAt).toLocaleDateString("es-MX", {
-                      day: "numeric",
-                      month: "short",
-                      year: "numeric",
-                    })}
-                  </p>
-                </div>
-
-                {/* Order badges */}
-                <div
-                  style={{
-                    display: "flex",
-                    gap: 6,
-                    flexWrap: "wrap",
-                    justifyContent: "flex-end",
-                    maxWidth: 300,
-                  }}
-                >
-                  {factura.images.slice(0, 4).map((img) => (
-                    <span
-                      key={img.id}
-                      style={{
-                        fontSize: 11,
-                        fontFamily: "var(--font-mono)",
-                        padding: "3px 8px",
-                        background: "var(--paper-lighter)",
-                        borderRadius: 4,
-                        color: "var(--chalk-dim)",
-                      }}
-                    >
-                      {img.numeroOrden}
-                    </span>
-                  ))}
-                  {factura.images.length > 4 && (
-                    <span
-                      style={{
-                        fontSize: 11,
-                        fontFamily: "var(--font-mono)",
-                        padding: "3px 8px",
-                        color: "var(--chalk-muted)",
-                      }}
-                    >
-                      +{factura.images.length - 4}
-                    </span>
-                  )}
-                </div>
-
-                {/* Start / Stop button */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  title={running || queued ? "Detener" : "Ejecutar"}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (running || queued) {
-                      stopFactura(factura.numeroFactura);
-                    } else {
-                      executeFactura(factura);
-                    }
-                  }}
-                  style={{
-                    width: 32,
-                    height: 32,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderRadius: 6,
-                    background: running || queued
-                      ? "rgba(194, 65, 12, 0.15)"
-                      : "transparent",
-                    border: "none",
-                    color: running || queued
-                      ? "var(--rust)"
-                      : "var(--chalk-muted)",
-                    cursor: "pointer",
-                    flexShrink: 0,
-                    transition: "color 0.15s, background 0.15s",
-                  }}
-                  onMouseEnter={(e) => {
-                    if (running || queued) {
-                      e.currentTarget.style.color = "var(--rust)";
-                      e.currentTarget.style.background = "rgba(194, 65, 12, 0.25)";
-                    } else {
-                      e.currentTarget.style.color = "var(--amber)";
-                      e.currentTarget.style.background = "var(--amber-glow)";
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (running || queued) {
-                      e.currentTarget.style.color = "var(--rust)";
-                      e.currentTarget.style.background = "rgba(194, 65, 12, 0.15)";
-                    } else {
-                      e.currentTarget.style.color = "var(--chalk-muted)";
-                      e.currentTarget.style.background = "transparent";
-                    }
-                  }}
-                >
-                  {running || queued ? (
-                    <Square size={13} />
-                  ) : (
-                    <Play size={15} />
-                  )}
-                </div>
-
-                {/* Delete button */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  title="Eliminar factura"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmDelete(factura.numeroFactura);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.stopPropagation();
+                    {running || queued ? (
+                      <Square size={13} />
+                    ) : (
+                      <Play size={16} />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-action-btn factura-delete-btn"
+                    title="Eliminar factura"
+                    aria-label="Eliminar factura"
+                    onClick={(event) => {
+                      event.stopPropagation();
                       setConfirmDelete(factura.numeroFactura);
-                    }
-                  }}
-                  style={{
-                    width: 32,
-                    height: 32,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderRadius: 6,
-                    background: "transparent",
-                    border: "none",
-                    color: "var(--chalk-muted)",
-                    cursor: "pointer",
-                    flexShrink: 0,
-                    transition: "color 0.15s, background 0.15s",
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.color = "var(--rust)";
-                    e.currentTarget.style.background = "rgba(194, 65, 12, 0.15)";
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.color = "var(--chalk-muted)";
-                    e.currentTarget.style.background = "transparent";
-                  }}
-                >
-                  <Trash2 size={15} />
-                </div>
-
-                <div
-                  style={{
-                    color: "var(--chalk-muted)",
-                    transition: "transform 0.2s",
-                    transform: isExpanded ? "rotate(0)" : "rotate(-90deg)",
-                    flexShrink: 0,
-                  }}
-                >
-                  <ChevronDown size={18} />
-                </div>
-              </button>
-
-              {/* Expanded content */}
-              {isExpanded && (
-                <div
-                  className="animate-fade-in"
-                  style={{
-                    padding: "4px 20px 20px",
-                    borderTop: "1px solid var(--paper-lighter)",
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns:
-                        "repeat(auto-fill, minmax(160px, 1fr))",
-                      gap: 14,
-                      marginTop: 16,
                     }}
                   >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {isExpanded && (
+                <div className="factura-expanded animate-fade-in">
+                  <div className="order-grid">
                     {factura.images.map((img, i) => {
-                      const status = getOrderStatus(factura.numeroFactura, img.id);
+                      const status = getOrderStatus(
+                        factura.numeroFactura,
+                        img.id,
+                      );
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={img.id}
-                          className="animate-fade-up"
-                          style={{
-                            background: "var(--ink)",
-                            borderRadius: 10,
-                            overflow: "hidden",
-                            border: `1px solid ${
-                              status === "processing"
-                                ? "var(--amber)"
-                                : status === "complete"
-                                  ? "var(--success)"
-                                  : status === "error"
-                                    ? "var(--rust)"
-                                    : "var(--paper-lighter)"
-                            }`,
-                            cursor: "pointer",
-                            transition: "transform 0.2s, border-color 0.3s",
-                            animationDelay: `${i * 0.04}s`,
-                            opacity: 0,
-                            animationFillMode: "forwards",
-                            position: "relative",
-                          }}
+                          className={`order-card animate-fade-up status-${status}`}
+                          style={{ animationDelay: `${i * 0.04}s` }}
                           onClick={() => setLightbox(img.previewUrl)}
-                          onMouseEnter={(e) => {
-                            e.currentTarget.style.transform = "translateY(-2px)";
-                            if (status === "idle")
-                              e.currentTarget.style.borderColor = "var(--amber)";
-                          }}
-                          onMouseLeave={(e) => {
-                            e.currentTarget.style.transform = "translateY(0)";
-                            if (status === "idle")
-                              e.currentTarget.style.borderColor = "var(--paper-lighter)";
-                          }}
                         >
-                          {/* Status overlay */}
                           {status !== "idle" && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                top: 8,
-                                right: 8,
-                                zIndex: 5,
-                                width: 28,
-                                height: 28,
-                                borderRadius: "50%",
-                                background:
-                                  status === "processing"
-                                    ? "var(--amber)"
-                                    : status === "error"
-                                      ? "var(--rust)"
-                                      : "var(--success)",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                              }}
+                            <span
+                              className={`order-status-badge status-${status}`}
                             >
                               {status === "processing" ? (
                                 <Loader2
                                   size={14}
                                   className="animate-spin"
-                                  style={{ color: "var(--ink)" }}
                                 />
                               ) : status === "error" ? (
-                                <AlertTriangle
-                                  size={14}
-                                  className="animate-stamp"
-                                  style={{ color: "white" }}
-                                />
+                                <AlertTriangle size={14} />
                               ) : (
-                                <Check
-                                  size={14}
-                                  className="animate-stamp"
-                                  style={{ color: "white" }}
-                                />
+                                <Check size={14} />
                               )}
-                            </div>
+                            </span>
                           )}
 
-                          <div
-                            style={{
-                              aspectRatio: "4/3",
-                              overflow: "hidden",
-                            }}
-                          >
-                            <img
-                              src={img.previewUrl}
-                              alt={img.name}
-                              style={{
-                                width: "100%",
-                                height: "100%",
-                                objectFit: "cover",
-                                opacity: status === "processing" ? 0.6 : 1,
-                                transition: "opacity 0.3s",
-                              }}
-                            />
-                          </div>
-                          <div style={{ padding: "10px 12px" }}>
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                marginBottom: 4,
-                              }}
+                          <span className="order-thumb">
+                            <img src={img.previewUrl} alt={img.name} />
+                          </span>
+                          <span className="order-info">
+                            <span
+                              className={`order-number status-${status}`}
                             >
-                              <Image
-                                size={12}
-                                style={{
-                                  color:
-                                    status === "complete"
-                                      ? "var(--success)"
-                                      : status === "error"
-                                        ? "var(--rust)"
-                                        : "var(--amber)",
-                                }}
-                              />
-                              <span
-                                style={{
-                                  fontSize: 13,
-                                  fontFamily: "var(--font-mono)",
-                                  fontWeight: 500,
-                                  color:
-                                    status === "complete"
-                                      ? "var(--success)"
-                                      : status === "error"
-                                        ? "var(--rust)"
-                                        : "var(--chalk)",
-                                }}
-                              >
-                                {img.numeroOrden}
-                              </span>
-                            </div>
-                            <p
-                              style={{
-                                fontSize: 11,
-                                color: "var(--chalk-muted)",
-                                margin: 0,
-                                whiteSpace: "nowrap",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
-                            >
+                              <Image size={12} />
+                              {img.numeroOrden}
+                            </span>
+                            <span className="order-caption">
                               {status === "processing"
                                 ? "Procesando..."
                                 : status === "complete"
@@ -732,229 +457,97 @@ export function Dashboard({ facturas, onNewUpload, onDeleteFactura }: DashboardP
                                   : status === "error"
                                     ? "Error"
                                     : img.name}
-                            </p>
-                          </div>
-                        </div>
+                            </span>
+                          </span>
+                        </button>
                       );
                     })}
                   </div>
                 </div>
               )}
-            </div>
+            </article>
           );
         })}
       </div>
 
-      {/* No results */}
-      {search && filtered.length === 0 && (
-        <div
-          style={{
-            textAlign: "center",
-            padding: "48px 24px",
-            color: "var(--chalk-muted)",
-          }}
-        >
-          <Search size={32} style={{ marginBottom: 12, opacity: 0.5 }} />
-          <p style={{ margin: 0, fontSize: 15 }}>
-            Sin resultados para "{search}"
-          </p>
+      {search && filtered.length === 0 && facturas.length > 0 && (
+        <div className="no-results">
+          <Search size={30} />
+          <p>Sin resultados para "{search}"</p>
         </div>
       )}
 
-      {/* Delete confirmation */}
-      {confirmDelete && (
-        <div
-          className="animate-fade-in"
-          onClick={() => setConfirmDelete(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.7)",
-            backdropFilter: "blur(4px)",
-            zIndex: 200,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 24,
-          }}
-        >
+      {confirmDelete &&
+        createPortal(
           <div
-            className="animate-fade-up"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              background: "var(--paper)",
-              border: "1px solid var(--paper-lighter)",
-              borderRadius: 14,
-              padding: "32px 28px 24px",
-              maxWidth: 400,
-              width: "100%",
-            }}
+            className="modal-overlay animate-fade-in"
+            onClick={() => setConfirmDelete(null)}
           >
             <div
-              style={{
-                width: 44,
-                height: 44,
-                borderRadius: 10,
-                background: "rgba(194, 65, 12, 0.12)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                marginBottom: 18,
-              }}
+              className="modal-card animate-fade-up"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Eliminar factura"
+              onClick={(event) => event.stopPropagation()}
             >
-              <Trash2 size={22} style={{ color: "var(--rust)" }} />
+              <div className="modal-icon is-danger">
+                <Trash2 size={22} />
+              </div>
+              <h3>Eliminar factura</h3>
+              <p className="modal-text">
+                ¿Estás seguro de eliminar la factura{" "}
+                <span className="accent-mono">{confirmDelete}</span>? Se
+                eliminarán todas las imágenes asociadas.
+              </p>
+              <p className="modal-note">Esta acción no se puede deshacer.</p>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setConfirmDelete(null)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => {
+                    onDeleteFactura(confirmDelete);
+                    setConfirmDelete(null);
+                  }}
+                >
+                  <Trash2 size={14} />
+                  Eliminar
+                </button>
+              </div>
             </div>
-            <h3
-              style={{
-                fontFamily: "var(--font-display)",
-                fontSize: 18,
-                fontWeight: 600,
-                margin: "0 0 8px",
-                color: "var(--chalk)",
-              }}
-            >
-              Eliminar factura
-            </h3>
-            <p
-              style={{
-                fontSize: 14,
-                color: "var(--chalk-dim)",
-                margin: "0 0 6px",
-                lineHeight: 1.5,
-              }}
-            >
-              ¿Estás seguro de eliminar la factura{" "}
-              <span
-                style={{
-                  fontFamily: "var(--font-mono)",
-                  color: "var(--amber)",
-                  fontWeight: 500,
-                }}
-              >
-                {confirmDelete}
-              </span>
-              ? Se eliminarán todas las imágenes asociadas.
-            </p>
-            <p
-              style={{
-                fontSize: 12,
-                color: "var(--chalk-muted)",
-                margin: "0 0 24px",
-                fontFamily: "var(--font-mono)",
-              }}
-            >
-              Esta acción no se puede deshacer.
-            </p>
-            <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-              <button
-                onClick={() => setConfirmDelete(null)}
-                style={{
-                  padding: "10px 18px",
-                  fontSize: 14,
-                  fontWeight: 500,
-                  fontFamily: "var(--font-display)",
-                  background: "var(--paper-lighter)",
-                  color: "var(--chalk)",
-                  border: "none",
-                  borderRadius: 8,
-                  cursor: "pointer",
-                  transition: "background 0.15s",
-                }}
-                onMouseEnter={(e) =>
-                  (e.currentTarget.style.background = "var(--paper-light)")
-                }
-                onMouseLeave={(e) =>
-                  (e.currentTarget.style.background = "var(--paper-lighter)")
-                }
-              >
-                Cancelar
-              </button>
-              <button
-                onClick={() => {
-                  onDeleteFactura(confirmDelete);
-                  setConfirmDelete(null);
-                }}
-                style={{
-                  padding: "10px 18px",
-                  fontSize: 14,
-                  fontWeight: 600,
-                  fontFamily: "var(--font-display)",
-                  background: "var(--rust)",
-                  color: "white",
-                  border: "none",
-                  borderRadius: 8,
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  transition: "background 0.15s",
-                }}
-                onMouseEnter={(e) =>
-                  (e.currentTarget.style.background = "#a93508")
-                }
-                onMouseLeave={(e) =>
-                  (e.currentTarget.style.background = "var(--rust)")
-                }
-              >
-                <Trash2 size={14} />
-                Eliminar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
-      {/* Lightbox */}
-      {lightbox && (
-        <div
-          className="animate-fade-in"
-          onClick={() => setLightbox(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.92)",
-            zIndex: 100,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 40,
-          }}
-        >
-          <button
-            onClick={() => setLightbox(null)}
-            style={{
-              position: "absolute",
-              top: 20,
-              right: 20,
-              background: "rgba(255,255,255,0.1)",
-              border: "none",
-              borderRadius: "50%",
-              width: 40,
-              height: 40,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              cursor: "pointer",
-              color: "white",
-              zIndex: 110,
-            }}
-          >
-            <X size={20} />
-          </button>
+      {lightbox &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: "85vw",
-              height: "85vh",
-              maxWidth: 1200,
-              borderRadius: 12,
-              overflow: "hidden",
-            }}
+            className="lightbox-overlay animate-fade-in"
+            onClick={() => setLightbox(null)}
           >
-            <ImageViewer src={lightbox} alt="Preview" minimal />
-          </div>
-        </div>
-      )}
+            <button
+              type="button"
+              className="lightbox-close"
+              onClick={() => setLightbox(null)}
+              aria-label="Cerrar vista previa"
+            >
+              <X size={22} />
+            </button>
+            <div
+              className="lightbox-content"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <ImageViewer src={lightbox} alt="Preview" minimal />
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

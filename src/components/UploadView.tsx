@@ -1,358 +1,488 @@
-import React, { useCallback, useRef, useState } from "react";
-import { Upload, FileImage, X, ArrowRight, Hash } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Camera,
+  CheckCircle2,
+  Hash,
+  Images,
+  Loader2,
+  ScanLine,
+  X,
+} from "lucide-react";
+import { CameraCapture } from "./CameraCapture";
+import { blobToFile, decodeImageFile } from "../lib/camera";
 
 interface UploadViewProps {
-  onNext: (numeroFactura: string, imageIds: string[], fileNames: string[]) => void;
+  onNext: (
+    numeroFactura: string,
+    imageIds: string[],
+    fileNames: string[],
+    initialOrders: string[],
+  ) => void;
+  autoOpenCamera?: boolean;
 }
 
-export function UploadView({ onNext }: UploadViewProps) {
-  const [numeroFactura, setNumeroFactura] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
-  const [previews, setPreviews] = useState<string[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+interface ScanEntry {
+  id: string;
+  file: File;
+  previewUrl: string;
+  numeroOrden: string;
+  detected: boolean;
+  confidence: number;
+  elapsedMs?: number;
+}
 
-  const addFiles = useCallback((newFiles: FileList | File[]) => {
-    const imageFiles = Array.from(newFiles).filter((f) =>
-      f.type.startsWith("image/")
+function makeId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) {
+  const [numeroFactura, setNumeroFactura] = useState("");
+  const [entries, setEntries] = useState<ScanEntry[]>([]);
+  const [cameraOpen, setCameraOpen] = useState(autoOpenCamera);
+  const [alignEntryId, setAlignEntryId] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const entriesRef = useRef<ScanEntry[]>(entries);
+  entriesRef.current = entries;
+
+  // Revoke preview URLs when leaving the view.
+  useEffect(() => {
+    return () => {
+      for (const entry of entriesRef.current) {
+        URL.revokeObjectURL(entry.previewUrl);
+      }
+    };
+  }, []);
+
+  const addGalleryFiles = useCallback(async (incoming: File[]) => {
+    const imageFiles = incoming.filter(
+      (file) =>
+        file.type.startsWith("image/") ||
+        /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(file.name),
     );
     if (imageFiles.length === 0) return;
 
-    setFiles((prev) => [...prev, ...imageFiles]);
+    setUploadError("");
+    setPreparing(true);
+    let failed = 0;
 
     for (const file of imageFiles) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        setPreviews((prev) => [...prev, e.target?.result as string]);
-      };
-      reader.readAsDataURL(file);
+      let frameUrl: string | null = null;
+      try {
+        const decoded = await decodeImageFile(file);
+        frameUrl = decoded.frameUrl;
+        const normalized = await blobToFile(
+          decoded.blob,
+          `orden-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
+        );
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: makeId(),
+            file: normalized,
+            previewUrl: decoded.frameUrl,
+            numeroOrden: "",
+            detected: false,
+            confidence: 0,
+          },
+        ]);
+      } catch {
+        if (frameUrl) URL.revokeObjectURL(frameUrl);
+        failed++;
+      }
+    }
+
+    setPreparing(false);
+    if (failed > 0) {
+      setUploadError(
+        `${failed} imagen${failed === 1 ? "" : "es"} no se pudo leer. Intenta con otra foto.`,
+      );
     }
   }, []);
 
-  const removeFile = (index: number) => {
-    setFiles((prev) => prev.filter((_, i) => i !== index));
-    setPreviews((prev) => prev.filter((_, i) => i !== index));
-  };
-
-  const handleDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault();
-      setDragOver(false);
-      addFiles(e.dataTransfer.files);
+  const handleGalleryPicked = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      if (files.length > 0) void addGalleryFiles(files);
     },
-    [addFiles]
+    [addGalleryFiles],
   );
 
-  const handleSubmit = async () => {
-    if (!numeroFactura.trim() || files.length === 0) return;
+  const handleDrop = useCallback(
+    (event: React.DragEvent) => {
+      event.preventDefault();
+      setDragOver(false);
+      void addGalleryFiles(Array.from(event.dataTransfer.files));
+    },
+    [addGalleryFiles],
+  );
+
+  const handleCameraUse = useCallback(
+    (result: {
+      file: File;
+      fileName: string;
+      numeroOrden: string;
+      confidence: number;
+      elapsedMs?: number;
+    }) => {
+      const entry: ScanEntry = {
+        id: makeId(),
+        file: result.file,
+        previewUrl: URL.createObjectURL(result.file),
+        numeroOrden: result.numeroOrden,
+        detected: Boolean(result.numeroOrden),
+        confidence: result.confidence,
+        elapsedMs: result.elapsedMs,
+      };
+      setEntries((prev) => [...prev, entry]);
+      setCameraOpen(false);
+      setUploadError("");
+    },
+    [],
+  );
+
+  const handleAlignUse = useCallback(
+    (result: {
+      file: File;
+      fileName: string;
+      numeroOrden: string;
+      confidence: number;
+      elapsedMs?: number;
+    }) => {
+      if (!alignEntryId) return;
+      setEntries((prev) =>
+        prev.map((entry) =>
+          entry.id === alignEntryId
+            ? {
+                ...entry,
+                file: result.file,
+                numeroOrden: result.numeroOrden || entry.numeroOrden,
+                detected:
+                  Boolean(result.numeroOrden) || entry.detected,
+                confidence: result.confidence || entry.confidence,
+                elapsedMs: result.elapsedMs ?? entry.elapsedMs,
+              }
+            : entry,
+        ),
+      );
+      setAlignEntryId(null);
+    },
+    [alignEntryId],
+  );
+
+  const removeEntry = useCallback((id: string) => {
+    setEntries((prev) => {
+      const target = prev.find((entry) => entry.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((entry) => entry.id !== id);
+    });
+  }, []);
+
+  const updateEntryOrder = useCallback((id: string, value: string) => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              numeroOrden: value,
+              detected: entry.detected && Boolean(value.trim()),
+            }
+          : entry,
+      ),
+    );
+  }, []);
+
+  const handleSubmit = useCallback(async () => {
+    if (!numeroFactura.trim() || entries.length === 0 || uploading) return;
     setUploading(true);
+    setUploadError("");
 
     try {
       const formData = new FormData();
-      for (const file of files) {
-        formData.append("images", file);
+      for (const entry of entries) {
+        formData.append("images", entry.file, entry.file.name);
       }
 
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
-      const data = await res.json();
-      const fileNames = files.map((f) => f.name);
-      onNext(numeroFactura.trim(), data.ids, fileNames);
-    } catch (err) {
-      console.error("Upload failed:", err);
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!res.ok) {
+        throw new Error("No se pudieron subir las imágenes.");
+      }
+      const data = (await res.json()) as { ids?: string[] };
+      if (!Array.isArray(data.ids) || data.ids.length !== entries.length) {
+        throw new Error("El servidor no devolvió las imágenes subidas.");
+      }
+
+      onNext(
+        numeroFactura.trim(),
+        data.ids,
+        entries.map((entry) => entry.file.name),
+        entries.map((entry) => entry.numeroOrden.trim()),
+      );
+    } catch (error) {
+      setUploadError(
+        error instanceof Error
+          ? error.message
+          : "Error de conexión al subir las imágenes.",
+      );
       setUploading(false);
     }
-  };
+  }, [entries, numeroFactura, onNext, uploading]);
 
-  const canSubmit = numeroFactura.trim().length > 0 && files.length > 0;
+  const alignEntry = alignEntryId
+    ? entries.find((entry) => entry.id === alignEntryId) ?? null
+    : null;
+  const canSubmit = numeroFactura.trim().length > 0 && entries.length > 0;
 
   return (
-    <div className="animate-fade-up" style={{ maxWidth: 720, margin: "0 auto" }}>
-      {/* Header */}
-      <div className="delay-1 animate-fade-up" style={{ marginBottom: 48 }}>
-        <p
-          style={{
-            fontFamily: "var(--font-mono)",
-            fontSize: 12,
-            textTransform: "uppercase",
-            letterSpacing: "0.2em",
-            color: "var(--amber)",
-            marginBottom: 8,
-          }}
-        >
-          Paso 1 de 2
+    <div className="upload-view page">
+      <header className="page-head animate-fade-up">
+        <p className="eyebrow">Paso 1 de 2</p>
+        <h1 className="page-title">Escanear órdenes</h1>
+        <p className="page-sub">
+          Toma una foto de la orden completa y coloca el recuadro «N° Orden» con
+          su número en la marca dorada. El número se lee en tu dispositivo.
         </p>
-        <h2
-          style={{
-            fontFamily: "var(--font-display)",
-            fontSize: 32,
-            fontWeight: 700,
-            margin: 0,
-            letterSpacing: "-0.02em",
-          }}
-        >
-          Subir imágenes
-        </h2>
-        <p style={{ color: "var(--chalk-dim)", marginTop: 8, fontSize: 15 }}>
-          Ingresa el número de factura y sube las imágenes correspondientes.
-        </p>
-      </div>
+      </header>
 
-      {/* Numero de factura */}
-      <div className="delay-2 animate-fade-up" style={{ marginBottom: 32 }}>
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            fontFamily: "var(--font-mono)",
-            fontSize: 13,
-            color: "var(--chalk-dim)",
-            marginBottom: 10,
-            textTransform: "uppercase",
-            letterSpacing: "0.1em",
-          }}
-        >
-          <Hash size={14} style={{ color: "var(--amber)" }} />
+      <section className="card upload-card animate-fade-up delay-1">
+        <label className="field-label" htmlFor="factura-numero">
+          <Hash size={14} />
           Número de Factura
         </label>
         <input
+          id="factura-numero"
+          className="input input-lg"
           type="text"
           value={numeroFactura}
-          onChange={(e) => setNumeroFactura(e.target.value)}
+          onChange={(event) => setNumeroFactura(event.target.value)}
           placeholder="Ej. FAC-2026-001"
-          style={{
-            width: "100%",
-            padding: "14px 16px",
-            fontSize: 18,
-            fontFamily: "var(--font-mono)",
-            fontWeight: 500,
-            background: "var(--paper)",
-            border: "1px solid var(--paper-lighter)",
-            borderRadius: 8,
-            color: "var(--chalk)",
-            outline: "none",
-            transition: "border-color 0.2s, box-shadow 0.2s",
-          }}
-          onFocus={(e) => {
-            e.target.style.borderColor = "var(--amber)";
-            e.target.style.boxShadow = "0 0 0 3px var(--amber-glow)";
-          }}
-          onBlur={(e) => {
-            e.target.style.borderColor = "var(--paper-lighter)";
-            e.target.style.boxShadow = "none";
-          }}
+          autoComplete="off"
+          autoCapitalize="characters"
+          enterKeyHint="next"
+          disabled={uploading}
         />
-      </div>
+      </section>
 
-      {/* Drop zone */}
-      <div
-        className="delay-3 animate-fade-up"
-        onDragOver={(e) => {
-          e.preventDefault();
+      <section
+        className={`scan-actions animate-fade-up delay-2 ${
+          dragOver ? "is-drag" : ""
+        }`}
+        onDragOver={(event) => {
+          event.preventDefault();
           setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
-        onClick={() => inputRef.current?.click()}
-        style={{
-          border: `2px dashed ${dragOver ? "var(--amber)" : "var(--paper-lighter)"}`,
-          borderRadius: 12,
-          padding: files.length > 0 ? "24px" : "56px 24px",
-          textAlign: "center",
-          cursor: "pointer",
-          background: dragOver ? "var(--amber-glow)" : "var(--paper)",
-          transition: "all 0.25s ease",
-          marginBottom: 32,
-        }}
       >
+        <button
+          type="button"
+          className="scan-btn scan-btn-primary"
+          onClick={() => setCameraOpen(true)}
+          disabled={preparing || uploading}
+        >
+          <span className="scan-btn-icon">
+            <Camera size={24} />
+          </span>
+          <span className="scan-btn-text">
+            <strong>Tomar foto</strong>
+            <small>Encuadra la orden completa</small>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="scan-btn scan-btn-secondary"
+          onClick={() => galleryInputRef.current?.click()}
+          disabled={preparing || uploading}
+        >
+          <span className="scan-btn-icon">
+            <Images size={22} />
+          </span>
+          <span className="scan-btn-text">
+            <strong>Galería</strong>
+            <small>Elegir fotos existentes</small>
+          </span>
+        </button>
+
         <input
-          ref={inputRef}
+          ref={galleryInputRef}
           type="file"
           accept="image/*"
           multiple
           style={{ display: "none" }}
-          onChange={(e) => e.target.files && addFiles(e.target.files)}
+          onChange={handleGalleryPicked}
         />
 
-        {files.length === 0 ? (
-          <div>
-            <Upload
-              size={40}
-              style={{
-                color: dragOver ? "var(--amber)" : "var(--chalk-muted)",
-                marginBottom: 16,
-                transition: "color 0.2s",
-              }}
-            />
-            <p
-              style={{
-                fontSize: 16,
-                fontWeight: 500,
-                color: "var(--chalk)",
-                margin: "0 0 6px",
-              }}
-            >
-              Arrastra imágenes aquí
-            </p>
-            <p
-              style={{
-                fontSize: 13,
-                color: "var(--chalk-muted)",
-                margin: 0,
-              }}
-            >
-              o haz clic para seleccionar archivos
-            </p>
+        {preparing && (
+          <p className="scan-preparing">
+            <Loader2 size={15} className="animate-spin" />
+            Preparando imágenes…
+          </p>
+        )}
+      </section>
+
+      {entries.length > 0 && (
+        <section className="entries-section animate-fade-up delay-3">
+          <div className="entries-head">
+            <h2>
+              Órdenes escaneadas
+              <span className="count-pill">{entries.length}</span>
+            </h2>
           </div>
-        ) : (
-          <div>
-            {/* Thumbnail grid */}
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(100px, 1fr))",
-                gap: 12,
-                marginBottom: 16,
-              }}
-            >
-              {previews.map((src, i) => (
-                <div
-                  key={i}
-                  className="animate-stamp"
-                  style={{
-                    position: "relative",
-                    aspectRatio: "1",
-                    borderRadius: 8,
-                    overflow: "hidden",
-                    border: "1px solid var(--paper-lighter)",
-                    animationDelay: `${i * 0.05}s`,
-                  }}
-                >
+
+          <div className="entry-list">
+            {entries.map((entry, index) => (
+              <article
+                key={entry.id}
+                className="entry-card animate-fade-up"
+                style={{ animationDelay: `${index * 0.04}s` }}
+              >
+                <div className="entry-thumb-wrap">
                   <img
-                    src={src}
-                    alt={files[i]?.name}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      objectFit: "cover",
-                    }}
+                    src={entry.previewUrl}
+                    alt={`Orden ${index + 1}`}
+                    className="entry-thumb"
                   />
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeFile(i);
-                    }}
-                    style={{
-                      position: "absolute",
-                      top: 4,
-                      right: 4,
-                      width: 22,
-                      height: 22,
-                      borderRadius: "50%",
-                      background: "rgba(0,0,0,0.7)",
-                      border: "none",
-                      color: "white",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      padding: 0,
-                    }}
+                  <span className="entry-index">{index + 1}</span>
+                </div>
+
+                <div className="entry-body">
+                  <label
+                    className="entry-label"
+                    htmlFor={`entry-order-${entry.id}`}
                   >
-                    <X size={12} />
-                  </button>
-                  <div
-                    style={{
-                      position: "absolute",
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      padding: "16px 6px 4px",
-                      background: "linear-gradient(transparent, rgba(0,0,0,0.8))",
-                      fontSize: 10,
-                      fontFamily: "var(--font-mono)",
-                      color: "var(--chalk-dim)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {files[i]?.name}
+                    N° Orden
+                  </label>
+                  <input
+                    id={`entry-order-${entry.id}`}
+                    className="input entry-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    enterKeyHint="next"
+                    placeholder="Sin número"
+                    value={entry.numeroOrden}
+                    onChange={(event) =>
+                      updateEntryOrder(entry.id, event.target.value)
+                    }
+                    disabled={uploading}
+                  />
+                  <div className="entry-meta">
+                    {entry.detected ? (
+                      <span className="badge badge-success">
+                        <CheckCircle2 size={12} />
+                        Detectado
+                        {entry.confidence
+                          ? ` ${Math.round(entry.confidence)}%`
+                          : ""}
+                      </span>
+                    ) : entry.numeroOrden.trim() ? (
+                      <span className="badge badge-muted">Manual</span>
+                    ) : (
+                      <span className="badge badge-warn">
+                        <AlertTriangle size={12} />
+                        Sin número
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      className="entry-detect-btn"
+                      onClick={() => setAlignEntryId(entry.id)}
+                      disabled={uploading}
+                    >
+                      <ScanLine size={15} />
+                      Leer con guía
+                    </button>
+
+                    {entry.elapsedMs !== undefined && (
+                      <span className="entry-perf">
+                        PADDLE · {(entry.elapsedMs / 1000).toFixed(1)} s
+                      </span>
+                    )}
                   </div>
                 </div>
-              ))}
-            </div>
 
-            <p
-              style={{
-                fontSize: 13,
-                color: "var(--chalk-muted)",
-                margin: 0,
-              }}
-            >
-              <FileImage
-                size={14}
-                style={{
-                  display: "inline",
-                  verticalAlign: "middle",
-                  marginRight: 6,
-                }}
-              />
-              {files.length} imagen{files.length !== 1 ? "es" : ""} — clic
-              para agregar más
-            </p>
+                <button
+                  type="button"
+                  className="entry-remove-btn"
+                  onClick={() => removeEntry(entry.id)}
+                  aria-label="Quitar imagen"
+                  disabled={uploading}
+                >
+                  <X size={18} />
+                </button>
+              </article>
+            ))}
           </div>
-        )}
+        </section>
+      )}
+
+      <div className="upload-footer">
+        <div className="upload-footer-inner">
+          {uploadError && (
+            <p className="form-error">
+              <AlertTriangle size={15} />
+              {uploadError}
+            </p>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary btn-block btn-lg"
+            onClick={() => void handleSubmit()}
+            disabled={!canSubmit || uploading || preparing}
+          >
+            {uploading ? (
+              <>
+                <Loader2 size={19} className="animate-spin" />
+                Subiendo…
+              </>
+            ) : (
+              <>
+                Continuar
+                <ArrowRight size={19} />
+              </>
+            )}
+          </button>
+          {!canSubmit && !uploading && (
+            <p className="upload-footer-hint">
+              {!numeroFactura.trim()
+                ? "Ingresa el número de factura"
+                : "Escanea o sube al menos una orden"}
+            </p>
+          )}
+        </div>
       </div>
 
-      {/* Submit */}
-      <div className="delay-4 animate-fade-up">
-        <button
-          onClick={handleSubmit}
-          disabled={!canSubmit || uploading}
-          style={{
-            width: "100%",
-            padding: "14px 24px",
-            fontSize: 15,
-            fontWeight: 600,
-            fontFamily: "var(--font-display)",
-            background: canSubmit ? "var(--amber)" : "var(--paper-lighter)",
-            color: canSubmit ? "var(--ink)" : "var(--chalk-muted)",
-            border: "none",
-            borderRadius: 8,
-            cursor: canSubmit ? "pointer" : "not-allowed",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 10,
-            transition: "all 0.25s ease",
-            opacity: uploading ? 0.7 : 1,
-          }}
-          onMouseEnter={(e) => {
-            if (canSubmit)
-              e.currentTarget.style.background = "var(--amber-light)";
-          }}
-          onMouseLeave={(e) => {
-            if (canSubmit) e.currentTarget.style.background = "var(--amber)";
-          }}
-        >
-          {uploading ? (
-            <>
-              <span
-                style={{ animation: "pulse 1.5s ease-in-out infinite" }}
-              >
-                Subiendo...
-              </span>
-            </>
-          ) : (
-            <>
-              Continuar
-              <ArrowRight size={18} />
-            </>
-          )}
-        </button>
-      </div>
+      {cameraOpen && (
+        <CameraCapture
+          key="live-camera"
+          onClose={() => setCameraOpen(false)}
+          onUse={handleCameraUse}
+        />
+      )}
+
+      {alignEntry && (
+        <CameraCapture
+          key={`align-${alignEntry.id}`}
+          alignImage={alignEntry.file}
+          onClose={() => setAlignEntryId(null)}
+          onUse={handleAlignUse}
+        />
+      )}
     </div>
   );
 }

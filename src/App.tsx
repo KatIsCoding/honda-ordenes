@@ -7,13 +7,20 @@ import { Navbar } from "./components/Navbar";
 import type { AppView, Factura } from "./types";
 import "./index.css";
 
+function getInitialScanParam(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).has("scan");
+}
+
 export function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
-  const [view, setView] = useState<AppView>("dashboard");
+  const [initialScan] = useState(getInitialScanParam);
+  const [view, setView] = useState<AppView>(initialScan ? "upload" : "dashboard");
   const [facturas, setFacturas] = useState<Factura[]>([]);
   const [pendingFactura, setPendingFactura] = useState<string>("");
   const [pendingImageIds, setPendingImageIds] = useState<string[]>([]);
   const [pendingFileNames, setPendingFileNames] = useState<string[]>([]);
+  const [pendingOrders, setPendingOrders] = useState<string[]>([]);
 
   // Check auth on mount
   useEffect(() => {
@@ -32,6 +39,12 @@ export function App() {
       .catch(console.error);
   }, [authenticated]);
 
+  // Clean the PWA shortcut query param once the app has loaded.
+  useEffect(() => {
+    if (!initialScan) return;
+    window.history.replaceState({}, "", window.location.pathname);
+  }, [initialScan]);
+
   // Loading state
   if (authenticated === null) return null;
 
@@ -44,10 +57,12 @@ export function App() {
     numeroFactura: string,
     imageIds: string[],
     fileNames: string[],
+    initialOrders: string[] = [],
   ) => {
     setPendingFactura(numeroFactura);
     setPendingImageIds(imageIds);
     setPendingFileNames(fileNames);
+    setPendingOrders(initialOrders);
     setView("assign");
   };
 
@@ -74,6 +89,7 @@ export function App() {
     setPendingFactura("");
     setPendingImageIds([]);
     setPendingFileNames([]);
+    setPendingOrders([]);
     setView("dashboard");
   };
 
@@ -81,12 +97,14 @@ export function App() {
     setPendingFactura("");
     setPendingImageIds([]);
     setPendingFileNames([]);
+    setPendingOrders([]);
     setView("upload");
   };
 
   const handleRemoveImage = (index: number) => {
     setPendingImageIds((prev) => prev.filter((_, i) => i !== index));
     setPendingFileNames((prev) => prev.filter((_, i) => i !== index));
+    setPendingOrders((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleDeleteFactura = (numeroFactura: string) => {
@@ -102,17 +120,23 @@ export function App() {
   };
 
   return (
-    <div style={{ minHeight: "100vh" }}>
+    <div className="app-shell">
       <Navbar view={view} facturaCount={facturas.length} />
 
-      <main style={{ padding: "48px 24px 80px" }}>
-        {view === "upload" && <UploadView onNext={handleUploadNext} />}
+      <main className="app-main">
+        {view === "upload" && (
+          <UploadView
+            onNext={handleUploadNext}
+            autoOpenCamera={initialScan}
+          />
+        )}
 
         {view === "assign" && (
           <AssignView
             imageIds={pendingImageIds}
             fileNames={pendingFileNames}
             numeroFactura={pendingFactura}
+            initialOrders={pendingOrders}
             onComplete={handleAssignComplete}
             onBack={handleBackToUpload}
             onRemoveImage={handleRemoveImage}
@@ -120,7 +144,11 @@ export function App() {
         )}
 
         {view === "dashboard" && (
-          <Dashboard facturas={facturas} onNewUpload={handleNewUpload} onDeleteFactura={handleDeleteFactura} />
+          <Dashboard
+            facturas={facturas}
+            onNewUpload={handleNewUpload}
+            onDeleteFactura={handleDeleteFactura}
+          />
         )}
       </main>
     </div>

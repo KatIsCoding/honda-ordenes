@@ -1,14 +1,184 @@
 import { serve } from "bun";
 import { join } from "path";
-import { mkdir } from "fs/promises";
+import { mkdir, rename, unlink } from "fs/promises";
 import index from "./index.html";
 import { SQLiteStorage } from "./api/storage";
 import { TaskManager } from "./api/tasks";
 
 const UPLOADS_DIR = join(import.meta.dir, "..", "uploads");
+const PUBLIC_DIR = join(import.meta.dir, "..", "public");
+const NODE_MODULES_DIR = join(import.meta.dir, "..", "node_modules");
+const DATA_DIR = join(import.meta.dir, "..", "data");
+const PADDLE_MODELS_CACHE = join(DATA_DIR, "paddle-models");
+const PADDLE_ORT_CACHE = join(DATA_DIR, "paddle-ort");
+const PADDLE_BAKED_DIR = join(import.meta.dir, "..", "paddle-assets");
 
-// Ensure uploads directory exists
+// Ensure runtime directories exist
 await mkdir(UPLOADS_DIR, { recursive: true });
+await mkdir(PADDLE_MODELS_CACHE, { recursive: true });
+await mkdir(PADDLE_ORT_CACHE, { recursive: true });
+
+async function serveFile(
+	filePath: string,
+	contentType: string,
+	cacheControl: string,
+	extraHeaders: Record<string, string> = {},
+): Promise<Response> {
+	const file = Bun.file(filePath);
+	if (!(await file.exists())) {
+		return new Response("Not found", { status: 404 });
+	}
+	return new Response(file, {
+		headers: {
+			"Content-Type": contentType,
+			"Cache-Control": cacheControl,
+			...extraHeaders,
+		},
+	});
+}
+
+// ─── PaddleOCR worker + model/runtime proxies ───
+const PADDLE_ASSETS_DIR = join(
+	NODE_MODULES_DIR,
+	"@paddleocr/paddleocr-js/dist/assets",
+);
+const PADDLE_WORKER_FILE = [
+	...new Bun.Glob("worker-entry-*.js").scanSync(PADDLE_ASSETS_DIR),
+][0];
+if (!PADDLE_WORKER_FILE) {
+	throw new Error("No se encontró el worker de @paddleocr/paddleocr-js");
+}
+const PADDLE_WORKER_PATH = join(PADDLE_ASSETS_DIR, PADDLE_WORKER_FILE);
+const PADDLE_WORKER_ETAG = `"${PADDLE_WORKER_FILE}"`;
+
+const PADDLE_MODEL_BASE =
+	"https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0";
+const PADDLE_MODEL_FILES: Record<string, string> = {
+	"PP-OCRv6_tiny_det_onnx_infer.tar": `${PADDLE_MODEL_BASE}/PP-OCRv6_tiny_det_onnx_infer.tar`,
+	"PP-OCRv6_tiny_rec_onnx_infer.tar": `${PADDLE_MODEL_BASE}/PP-OCRv6_tiny_rec_onnx_infer.tar`,
+};
+const PADDLE_ORT_FILES: Record<string, string> = {
+	"ort-wasm-simd-threaded.jsep.mjs":
+		"https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/ort-wasm-simd-threaded.jsep.mjs",
+	"ort-wasm-simd-threaded.jsep.wasm":
+		"https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/ort-wasm-simd-threaded.jsep.wasm",
+};
+const remoteFetchPromises = new Map<string, Promise<string>>();
+
+async function cacheRemoteFile(
+	cacheDir: string,
+	fileName: string,
+	url: string,
+): Promise<string> {
+	const filePath = join(cacheDir, fileName);
+	if (await Bun.file(filePath).exists()) return filePath;
+
+	let pending = remoteFetchPromises.get(filePath);
+	if (!pending) {
+		pending = (async () => {
+			const response = await fetch(url);
+			if (!response.ok) {
+				throw new Error(`HTTP ${response.status} al descargar ${fileName}`);
+			}
+			const bytes = new Uint8Array(await response.arrayBuffer());
+			const tempPath = `${filePath}.tmp-${crypto.randomUUID()}`;
+			await Bun.write(tempPath, bytes);
+			await rename(tempPath, filePath);
+			return filePath;
+		})().finally(() => remoteFetchPromises.delete(filePath));
+		remoteFetchPromises.set(filePath, pending);
+	}
+	return pending;
+}
+
+/**
+ * Serves a PaddleOCR asset from the baked/local cache, or streams it from
+ * upstream immediately while writing a background copy to the data cache.
+ * Streaming avoids mobile fetch timeouts caused by waiting for a full
+ * upstream buffer first.
+ */
+async function servePaddleAsset(
+	kind: "models" | "ort",
+	fileName: string,
+	upstreamUrl: string,
+	contentType: string,
+): Promise<Response> {
+	const cacheDir = kind === "models" ? PADDLE_MODELS_CACHE : PADDLE_ORT_CACHE;
+	const bakedPath = join(PADDLE_BAKED_DIR, kind, fileName);
+	if (await Bun.file(bakedPath).exists()) {
+		return serveFile(
+			bakedPath,
+			contentType,
+			"public, max-age=31536000, immutable",
+		);
+	}
+	const cachedPath = join(cacheDir, fileName);
+	if (await Bun.file(cachedPath).exists()) {
+		return serveFile(
+			cachedPath,
+			contentType,
+			"public, max-age=31536000, immutable",
+		);
+	}
+
+	let upstream: Response;
+	try {
+		upstream = await fetch(upstreamUrl);
+	} catch (error) {
+		console.error(`Error contactando upstream para ${fileName}:`, error);
+		return new Response("No se pudo descargar el recurso", { status: 502 });
+	}
+	if (!upstream.ok || !upstream.body) {
+		return new Response("No se pudo descargar el recurso", { status: 502 });
+	}
+
+	const [clientBody, cacheBody] = upstream.body.tee();
+
+	// Cache in the background so the client gets bytes immediately and a
+	// disconnected client doesn't abort the cache fill.
+	void (async () => {
+		const tempPath = join(cacheDir, `${fileName}.tmp-${crypto.randomUUID()}`);
+		const writer = Bun.file(tempPath).writer({ highWaterMark: 1024 * 1024 });
+		try {
+			const reader = cacheBody.getReader();
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value) await writer.write(value);
+			}
+			await writer.end();
+			await rename(tempPath, cachedPath);
+		} catch (error) {
+			console.warn(`No se pudo cachear ${fileName}:`, error);
+			try {
+				await writer.end();
+			} catch {
+				// Ignore close errors.
+			}
+			await unlink(tempPath).catch(() => {});
+		}
+	})();
+
+	const headers = new Headers();
+	headers.set("Content-Type", contentType);
+	const contentLength = upstream.headers.get("content-length");
+	if (contentLength) headers.set("Content-Length", contentLength);
+	headers.set("Cache-Control", "public, max-age=31536000, immutable");
+	return new Response(clientBody, { status: 200, headers });
+}
+
+/** Prefills the local cache in the background after startup. */
+function prewarmPaddleAssets() {
+	const tasks: Promise<unknown>[] = [
+		...Object.entries(PADDLE_MODEL_FILES).map(([file, url]) =>
+			cacheRemoteFile(PADDLE_MODELS_CACHE, file, url).catch(() => {}),
+		),
+		...Object.entries(PADDLE_ORT_FILES).map(([file, url]) =>
+			cacheRemoteFile(PADDLE_ORT_CACHE, file, url).catch(() => {}),
+		),
+	];
+	void Promise.allSettled(tasks);
+}
 
 const storage = new SQLiteStorage();
 const taskManager = new TaskManager(storage);
@@ -108,7 +278,88 @@ async function resolveImagePath(imageId: string): Promise<string | null> {
 const server = serve({
 	routes: {
 		"/login": index,
-		"/*": index,
+
+		// ─── PWA assets ───
+		"/manifest.webmanifest": {
+			async GET() {
+				return serveFile(
+					join(PUBLIC_DIR, "manifest.webmanifest"),
+					"application/manifest+json; charset=utf-8",
+					"public, max-age=3600",
+				);
+			},
+		},
+		"/sw.js": {
+			async GET() {
+				return serveFile(
+					join(PUBLIC_DIR, "sw.js"),
+					"application/javascript; charset=utf-8",
+					"no-cache, no-store, must-revalidate",
+					{ "Service-Worker-Allowed": "/" },
+				);
+			},
+		},
+		"/favicon.ico": {
+			GET() {
+				return new Response(null, { status: 204 });
+			},
+		},
+		"/paddle-worker.js": {
+			async GET(req) {
+				if (req.headers.get("if-none-match") === PADDLE_WORKER_ETAG) {
+					return new Response(null, {
+						status: 304,
+						headers: {
+							ETag: PADDLE_WORKER_ETAG,
+							"Cache-Control": "no-cache",
+						},
+					});
+				}
+				return serveFile(
+					PADDLE_WORKER_PATH,
+					"application/javascript; charset=utf-8",
+					"no-cache",
+					{ ETag: PADDLE_WORKER_ETAG },
+				);
+			},
+		},
+		"/paddle/models/:file": {
+			async GET(req: Request & { params: { file: string } }) {
+				const file = req.params.file;
+				const source = PADDLE_MODEL_FILES[file];
+				if (!source) return new Response("Not found", { status: 404 });
+				return servePaddleAsset("models", file, source, "application/x-tar");
+			},
+		},
+		"/paddle-ort/:file": {
+			async GET(req: Request & { params: { file: string } }) {
+				const file = req.params.file;
+				const source = PADDLE_ORT_FILES[file];
+				if (!source) return new Response("Not found", { status: 404 });
+				const contentType = file.endsWith(".wasm")
+					? "application/wasm"
+					: "application/javascript; charset=utf-8";
+				return servePaddleAsset("ort", file, source, contentType);
+			},
+		},
+		"/icons/:file": {
+			async GET(req: Request & { params: { file: string } }) {
+				const name = req.params.file;
+				if (!/^[a-zA-Z0-9._-]+$/.test(name)) {
+					return new Response("Not found", { status: 404 });
+				}
+				const contentType = name.endsWith(".svg")
+					? "image/svg+xml; charset=utf-8"
+					: name.endsWith(".png")
+						? "image/png"
+						: "application/octet-stream";
+				return serveFile(
+					join(PUBLIC_DIR, "icons", name),
+					contentType,
+					"public, max-age=86400",
+				);
+			},
+		},
 
 		"/api/auth/login": {
 			async POST(req) {
@@ -242,6 +493,8 @@ const server = serve({
 				return new Response("Not found", { status: 404 });
 			},
 		},
+
+		"/*": index,
 	},
 
 	development: process.env.NODE_ENV !== "production" && {
@@ -249,5 +502,8 @@ const server = serve({
 		console: true,
 	},
 });
+
+// Warm PaddleOCR assets in the background (non-blocking).
+prewarmPaddleAssets();
 
 console.log(`🚀 Server running at ${server.url}`);

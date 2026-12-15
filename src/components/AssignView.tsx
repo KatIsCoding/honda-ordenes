@@ -1,11 +1,20 @@
 import React, { useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Tag, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Tag,
+  Trash2,
+} from "lucide-react";
 import { ImageViewer } from "./ImageViewer";
 
 interface AssignViewProps {
   imageIds: string[];
   fileNames: string[];
   numeroFactura: string;
+  initialOrders?: string[];
   onComplete: (assignments: Record<string, string>) => void;
   onBack: () => void;
   onRemoveImage: (index: number) => void;
@@ -15,33 +24,57 @@ export function AssignView({
   imageIds,
   fileNames,
   numeroFactura,
+  initialOrders = [],
   onComplete,
   onBack,
   onRemoveImage,
 }: AssignViewProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [assignments, setAssignments] = useState<Record<string, string>>({});
-  const [inputValue, setInputValue] = useState("");
+  const [assignments, setAssignments] = useState<Record<string, string>>(
+    () => {
+      const initial: Record<string, string> = {};
+      imageIds.forEach((id, index) => {
+        const value = initialOrders[index]?.trim();
+        if (value) initial[id] = value;
+      });
+      return initial;
+    },
+  );
+  const [inputValue, setInputValue] = useState(
+    () => initialOrders[0]?.trim() ?? "",
+  );
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
 
-  const currentId = imageIds[currentIndex]!;
   const total = imageIds.length;
+  const safeIndex = Math.min(currentIndex, Math.max(0, total - 1));
+  const currentId = imageIds[safeIndex];
+
+  if (!currentId) return null;
+
   const assignedCount = Object.keys(assignments).length;
-  const allAssigned = assignedCount === total;
+  const allAssigned = total > 0 && assignedCount === total;
 
   const assignCurrent = () => {
-    if (!inputValue.trim()) return;
-    setAssignments((prev) => ({ ...prev, [currentId]: inputValue.trim() }));
-    setInputValue("");
+    const value = inputValue.trim();
+    if (!value) return;
+    setAssignments((prev) => ({ ...prev, [currentId]: value }));
 
-    if (currentIndex < total - 1) {
-      setCurrentIndex((i) => i + 1);
+    if (safeIndex < total - 1) {
+      const nextIndex = safeIndex + 1;
+      const nextId = imageIds[nextIndex];
+      setCurrentIndex(nextIndex);
+      setInputValue((nextId && assignments[nextId]) || "");
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+    } else {
+      setInputValue(value);
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
       assignCurrent();
     }
   };
@@ -49,520 +82,214 @@ export function AssignView({
   const goTo = (index: number) => {
     if (index >= 0 && index < total) {
       setCurrentIndex(index);
-      setInputValue(assignments[imageIds[index]!] || "");
+      const id = imageIds[index];
+      setInputValue((id && assignments[id]) || "");
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
     }
   };
 
   const removeImage = (index: number) => {
-    const id = imageIds[index]!;
-    // Clean up assignment for this image
-    setAssignments((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    // Adjust currentIndex if needed
+    const id = imageIds[index];
+    if (!id) return;
     if (total <= 1) {
       onBack();
       return;
     }
-    if (currentIndex >= total - 1) {
-      setCurrentIndex(Math.max(0, total - 2));
-    } else if (currentIndex > index) {
-      setCurrentIndex(currentIndex - 1);
-    }
+
+    const nextAssignments = { ...assignments };
+    delete nextAssignments[id];
+
+    const remainingIds = imageIds.filter((_, i) => i !== index);
+    const nextIndex =
+      safeIndex === index
+        ? Math.min(index, remainingIds.length - 1)
+        : safeIndex > index
+          ? safeIndex - 1
+          : safeIndex;
+    const nextId = remainingIds[nextIndex];
+
+    setAssignments(nextAssignments);
+    setCurrentIndex(nextIndex);
+    setInputValue((nextId && nextAssignments[nextId]) || "");
     onRemoveImage(index);
   };
 
   return (
-    <div className="animate-fade-up" style={{ maxWidth: 860, margin: "0 auto" }}>
-      {/* Header */}
-      <div style={{ marginBottom: 40 }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 8,
-          }}
-        >
-          <p
-            style={{
-              fontFamily: "var(--font-mono)",
-              fontSize: 12,
-              textTransform: "uppercase",
-              letterSpacing: "0.2em",
-              color: "var(--amber)",
-              margin: 0,
-            }}
-          >
-            Paso 2 de 2
-          </p>
-          <button
-            onClick={onBack}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              background: "none",
-              border: "none",
-              color: "var(--chalk-muted)",
-              fontSize: 13,
-              cursor: "pointer",
-              fontFamily: "var(--font-mono)",
-              padding: 0,
-            }}
-          >
-            <ArrowLeft size={14} />
+    <div className="assign-view page animate-fade-up">
+      <header className="page-head assign-head">
+        <div className="assign-topline">
+          <p className="eyebrow">Paso 2 de 2</p>
+          <button type="button" className="link-btn" onClick={onBack}>
+            <ArrowLeft size={15} />
             Volver
           </button>
         </div>
-        <h2
-          style={{
-            fontFamily: "var(--font-display)",
-            fontSize: 32,
-            fontWeight: 700,
-            margin: 0,
-            letterSpacing: "-0.02em",
-          }}
-        >
-          Asignar órdenes
-        </h2>
-        <p style={{ color: "var(--chalk-dim)", marginTop: 8, fontSize: 15 }}>
-          Factura{" "}
-          <span
-            style={{
-              fontFamily: "var(--font-mono)",
-              color: "var(--amber)",
-              fontWeight: 500,
-            }}
-          >
-            {numeroFactura}
-          </span>{" "}
-          — Asigna un número de orden a cada imagen.
+        <h1 className="page-title">Asignar órdenes</h1>
+        <p className="page-sub">
+          Factura <span className="accent-mono">{numeroFactura}</span> — revisa
+          o asigna un número de orden a cada imagen.
         </p>
-      </div>
+      </header>
 
-      {/* Progress bar */}
-      <div
-        className="delay-1 animate-fade-up"
-        style={{
-          background: "var(--paper)",
-          borderRadius: 4,
-          height: 4,
-          marginBottom: 32,
-          overflow: "hidden",
-        }}
-      >
+      <div className="progress-bar delay-1 animate-fade-up">
         <div
-          style={{
-            height: "100%",
-            width: `${(assignedCount / total) * 100}%`,
-            background: allAssigned
-              ? "var(--success)"
-              : "var(--amber)",
-            borderRadius: 4,
-            transition: "width 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)",
-          }}
+          className={`progress-bar-fill ${allAssigned ? "is-complete" : ""}`}
+          style={{ width: `${total ? (assignedCount / total) * 100 : 0}%` }}
         />
       </div>
 
-      {/* Main content */}
-      <div
-        className="delay-2 animate-fade-up"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "1fr 320px",
-          gap: 32,
-          alignItems: "start",
-        }}
-      >
-        {/* Image preview */}
-        <div>
-          <div
-            style={{
-              position: "relative",
-              background: "var(--paper)",
-              borderRadius: 12,
-              overflow: "hidden",
-              border: "1px solid var(--paper-lighter)",
-              aspectRatio: "4/3",
-            }}
-          >
+      <div className="assign-layout delay-2 animate-fade-up">
+        <div className="assign-preview-col">
+          <div className="assign-preview">
             <ImageViewer
               src={`/api/image/${currentId}`}
-              alt={fileNames[currentIndex]}
+              alt={fileNames[safeIndex]}
               zoom={zoom}
               onZoomChange={setZoom}
               pan={pan}
               onPanChange={setPan}
             />
 
-            {/* Navigation overlay */}
-            <div
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: 0,
-                right: 0,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "24px 16px 12px",
-                background:
-                  "linear-gradient(transparent, rgba(0,0,0,0.85))",
-              }}
-            >
+            <div className="preview-nav">
               <button
-                onClick={() => goTo(currentIndex - 1)}
-                disabled={currentIndex === 0}
-                style={{
-                  background: "rgba(255,255,255,0.1)",
-                  border: "none",
-                  borderRadius: 6,
-                  color: currentIndex === 0 ? "var(--chalk-muted)" : "white",
-                  cursor: currentIndex === 0 ? "not-allowed" : "pointer",
-                  padding: "6px 8px",
-                  display: "flex",
-                  alignItems: "center",
-                }}
+                type="button"
+                className="preview-nav-btn"
+                onClick={() => goTo(safeIndex - 1)}
+                disabled={safeIndex === 0}
+                aria-label="Imagen anterior"
               >
-                <ChevronLeft size={18} />
+                <ChevronLeft size={20} />
               </button>
-
-              <span
-                style={{
-                  fontFamily: "var(--font-mono)",
-                  fontSize: 13,
-                  color: "var(--chalk-dim)",
-                }}
-              >
-                {currentIndex + 1} / {total}
+              <span className="preview-counter">
+                {safeIndex + 1} / {total}
               </span>
-
               <button
-                onClick={() => goTo(currentIndex + 1)}
-                disabled={currentIndex === total - 1}
-                style={{
-                  background: "rgba(255,255,255,0.1)",
-                  border: "none",
-                  borderRadius: 6,
-                  color:
-                    currentIndex === total - 1
-                      ? "var(--chalk-muted)"
-                      : "white",
-                  cursor:
-                    currentIndex === total - 1 ? "not-allowed" : "pointer",
-                  padding: "6px 8px",
-                  display: "flex",
-                  alignItems: "center",
-                }}
+                type="button"
+                className="preview-nav-btn"
+                onClick={() => goTo(safeIndex + 1)}
+                disabled={safeIndex === total - 1}
+                aria-label="Imagen siguiente"
               >
-                <ChevronRight size={18} />
+                <ChevronRight size={20} />
               </button>
             </div>
 
-            {/* Assigned stamp */}
             {assignments[currentId] && (
-              <div
-                className="animate-stamp"
-                style={{
-                  position: "absolute",
-                  top: 16,
-                  right: 16,
-                  background: "var(--success)",
-                  color: "white",
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  fontSize: 12,
-                  fontFamily: "var(--font-mono)",
-                  fontWeight: 500,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 4,
-                }}
-              >
+              <div className="preview-stamp animate-stamp">
                 <Check size={12} />
                 {assignments[currentId]}
               </div>
             )}
           </div>
 
-          <p
-            style={{
-              fontFamily: "var(--font-mono)",
-              fontSize: 12,
-              color: "var(--chalk-muted)",
-              marginTop: 10,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {fileNames[currentIndex]}
-          </p>
+          <p className="assign-filename">{fileNames[safeIndex]}</p>
         </div>
 
-        {/* Assignment panel */}
-        <div>
-          {/* Input */}
-          <div style={{ marginBottom: 24 }}>
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontFamily: "var(--font-mono)",
-                fontSize: 12,
-                color: "var(--chalk-dim)",
-                marginBottom: 10,
-                textTransform: "uppercase",
-                letterSpacing: "0.1em",
-              }}
-            >
-              <Tag size={13} style={{ color: "var(--amber)" }} />
+        <div className="assign-panel">
+          <div className="assign-input-block">
+            <label className="field-label" htmlFor="assign-order-input">
+              <Tag size={13} />
               Número de Orden
             </label>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div className="assign-input-row">
               <input
+                id="assign-order-input"
+                className="input input-mono"
                 type="text"
                 value={inputValue}
-                onChange={(e) => setInputValue(e.target.value)}
+                onChange={(event) => setInputValue(event.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Ej. ORD-001"
-                autoFocus
-                style={{
-                  flex: 1,
-                  padding: "12px 14px",
-                  fontSize: 16,
-                  fontFamily: "var(--font-mono)",
-                  fontWeight: 500,
-                  background: "var(--paper)",
-                  border: "1px solid var(--paper-lighter)",
-                  borderRadius: 8,
-                  color: "var(--chalk)",
-                  outline: "none",
-                  transition: "border-color 0.2s, box-shadow 0.2s",
-                }}
-                onFocus={(e) => {
-                  e.target.style.borderColor = "var(--amber)";
-                  e.target.style.boxShadow = "0 0 0 3px var(--amber-glow)";
-                }}
-                onBlur={(e) => {
-                  e.target.style.borderColor = "var(--paper-lighter)";
-                  e.target.style.boxShadow = "none";
-                }}
+                placeholder="Ej. 872128"
+                inputMode="numeric"
+                enterKeyHint="next"
+                autoComplete="off"
+                autoCapitalize="characters"
               />
               <button
+                type="button"
+                className="btn btn-primary assign-confirm-btn"
                 onClick={assignCurrent}
                 disabled={!inputValue.trim()}
-                style={{
-                  padding: "0 14px",
-                  background: inputValue.trim()
-                    ? "var(--amber)"
-                    : "var(--paper-lighter)",
-                  color: inputValue.trim()
-                    ? "var(--ink)"
-                    : "var(--chalk-muted)",
-                  border: "none",
-                  borderRadius: 8,
-                  cursor: inputValue.trim() ? "pointer" : "not-allowed",
-                  display: "flex",
-                  alignItems: "center",
-                  transition: "all 0.2s",
-                }}
+                aria-label="Asignar número de orden"
               >
-                <Check size={18} />
+                <Check size={20} />
               </button>
             </div>
-            <p
-              style={{
-                fontSize: 12,
-                color: "var(--chalk-muted)",
-                marginTop: 8,
-                fontFamily: "var(--font-mono)",
-              }}
-            >
-              Enter para asignar y avanzar
+            <p className="assign-hint">
+              Escribe o corrige el número y presiona Enter para avanzar.
             </p>
           </div>
 
-          {/* Thumbnails list */}
-          <div>
-            <p
-              style={{
-                fontFamily: "var(--font-mono)",
-                fontSize: 11,
-                textTransform: "uppercase",
-                letterSpacing: "0.15em",
-                color: "var(--chalk-muted)",
-                marginBottom: 12,
-              }}
-            >
+          <div className="assign-thumbs-block">
+            <p className="thumbs-title">
               Imágenes ({assignedCount}/{total} asignadas)
             </p>
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                maxHeight: 340,
-                overflowY: "auto",
-              }}
-            >
-              {imageIds.map((id, i) => {
-                const isActive = i === currentIndex;
-                const isAssigned = !!assignments[id];
+            <div className="assign-thumbs">
+              {imageIds.map((id, index) => {
+                const isActive = index === safeIndex;
+                const isAssigned = Boolean(assignments[id]);
                 return (
-                  <button
+                  <div
                     key={id}
-                    onClick={() => goTo(i)}
-                    className="animate-slide-in"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 10,
-                      padding: "8px 10px",
-                      background: isActive
-                        ? "var(--paper-light)"
-                        : "transparent",
-                      border: isActive
-                        ? "1px solid var(--amber)"
-                        : "1px solid transparent",
-                      borderRadius: 8,
-                      cursor: "pointer",
-                      textAlign: "left",
-                      transition: "all 0.15s",
-                      animationDelay: `${i * 0.03}s`,
-                    }}
+                    className={`assign-thumb-row animate-slide-in ${
+                      isActive ? "is-active" : ""
+                    }`}
+                    style={{ animationDelay: `${index * 0.03}s` }}
                   >
-                    <img
-                      src={`/api/image/${id}`}
-                      alt=""
-                      style={{
-                        width: 40,
-                        height: 40,
-                        objectFit: "cover",
-                        borderRadius: 4,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <p
-                        style={{
-                          fontSize: 12,
-                          color: "var(--chalk)",
-                          margin: 0,
-                          whiteSpace: "nowrap",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                        }}
-                      >
-                        {fileNames[i]}
-                      </p>
-                      {isAssigned ? (
-                        <p
-                          style={{
-                            fontSize: 11,
-                            fontFamily: "var(--font-mono)",
-                            color: "var(--success)",
-                            margin: 0,
-                          }}
-                        >
-                          {assignments[id]}
-                        </p>
-                      ) : (
-                        <p
-                          style={{
-                            fontSize: 11,
-                            color: "var(--chalk-muted)",
-                            margin: 0,
-                          }}
-                        >
-                          Sin asignar
-                        </p>
-                      )}
-                    </div>
-                    {isAssigned && (
-                      <Check
-                        size={14}
-                        style={{ color: "var(--success)", flexShrink: 0 }}
-                      />
-                    )}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      title="Eliminar imagen"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeImage(i);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.stopPropagation();
-                          removeImage(i);
-                        }
-                      }}
-                      style={{
-                        width: 26,
-                        height: 26,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderRadius: 6,
-                        background: "transparent",
-                        border: "none",
-                        color: "var(--chalk-muted)",
-                        cursor: "pointer",
-                        flexShrink: 0,
-                        transition: "color 0.15s, background 0.15s",
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.color = "var(--rust)";
-                        e.currentTarget.style.background = "rgba(194, 65, 12, 0.15)";
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.color = "var(--chalk-muted)";
-                        e.currentTarget.style.background = "transparent";
-                      }}
+                    <button
+                      type="button"
+                      className="assign-thumb-main"
+                      onClick={() => goTo(index)}
                     >
-                      <Trash2 size={13} />
-                    </div>
-                  </button>
+                      <img
+                        src={`/api/image/${id}`}
+                        alt=""
+                        className="assign-thumb-img"
+                      />
+                      <span className="assign-thumb-info">
+                        <span className="assign-thumb-name">
+                          {fileNames[index]}
+                        </span>
+                        {isAssigned ? (
+                          <span className="assign-thumb-order is-assigned">
+                            {assignments[id]}
+                          </span>
+                        ) : (
+                          <span className="assign-thumb-order">
+                            Sin asignar
+                          </span>
+                        )}
+                      </span>
+                      {isAssigned && (
+                        <Check size={15} className="assign-thumb-check" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="assign-thumb-remove"
+                      onClick={() => removeImage(index)}
+                      aria-label="Eliminar imagen"
+                      title="Eliminar imagen"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
                 );
               })}
             </div>
           </div>
 
-          {/* Finish button */}
           <button
+            type="button"
+            className="btn btn-primary btn-block btn-lg assign-finish-btn"
             onClick={() => onComplete(assignments)}
             disabled={!allAssigned}
-            style={{
-              width: "100%",
-              padding: "14px 24px",
-              fontSize: 15,
-              fontWeight: 600,
-              fontFamily: "var(--font-display)",
-              background: allAssigned ? "var(--amber)" : "var(--paper)",
-              color: allAssigned ? "var(--ink)" : "var(--chalk-muted)",
-              border: allAssigned
-                ? "none"
-                : "1px dashed var(--paper-lighter)",
-              borderRadius: 8,
-              cursor: allAssigned ? "pointer" : "not-allowed",
-              marginTop: 20,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 10,
-              transition: "all 0.3s ease",
-            }}
           >
             {allAssigned ? (
               <>
                 Guardar factura
-                <ArrowRight size={18} />
+                <ArrowRight size={19} />
               </>
             ) : (
               `Asigna las ${total - assignedCount} restantes`
