@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Honda — Gestión de Órdenes",
   "short_name": "Honda Órdenes",
-  "description": "Escanea órdenes de trabajo y gestiona facturas desde tu teléfono.",
+  "description": "Escanea y gestiona órdenes de trabajo desde tu teléfono.",
   "lang": "es",
   "dir": "ltr",
   "start_url": "/",

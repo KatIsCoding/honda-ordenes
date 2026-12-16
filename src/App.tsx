@@ -4,7 +4,7 @@ import { AssignView } from "./components/AssignView";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { Navbar } from "./components/Navbar";
-import type { AppView, Factura } from "./types";
+import type { AppView, OrderGroup } from "./types";
 import "./index.css";
 
 function getInitialScanParam(): boolean {
@@ -16,11 +16,12 @@ export function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [initialScan] = useState(getInitialScanParam);
   const [view, setView] = useState<AppView>(initialScan ? "upload" : "dashboard");
-  const [facturas, setFacturas] = useState<Factura[]>([]);
-  const [pendingFactura, setPendingFactura] = useState<string>("");
+  const [orderGroups, setOrderGroups] = useState<OrderGroup[]>([]);
+  const [pendingOrderNumber, setPendingOrderNumber] = useState<string>("");
   const [pendingImageIds, setPendingImageIds] = useState<string[]>([]);
   const [pendingFileNames, setPendingFileNames] = useState<string[]>([]);
-  const [pendingOrders, setPendingOrders] = useState<string[]>([]);
+  const [savingGroup, setSavingGroup] = useState(false);
+  const [saveGroupError, setSaveGroupError] = useState("");
 
   // Check auth on mount
   useEffect(() => {
@@ -30,12 +31,12 @@ export function App() {
       .catch(() => setAuthenticated(false));
   }, []);
 
-  // Load invoices once authenticated
+  // Load order groups once authenticated
   useEffect(() => {
     if (!authenticated) return;
-    fetch("/api/invoices")
+    fetch("/api/order-groups")
       .then((res) => res.json())
-      .then((data) => setFacturas(data))
+      .then((data) => setOrderGroups(Array.isArray(data) ? data : []))
       .catch(console.error);
   }, [authenticated]);
 
@@ -54,79 +55,106 @@ export function App() {
   }
 
   const handleUploadNext = (
-    numeroFactura: string,
+    orderNumber: string,
     imageIds: string[],
     fileNames: string[],
-    initialOrders: string[] = [],
   ) => {
-    setPendingFactura(numeroFactura);
+    setSaveGroupError("");
+    setPendingOrderNumber(orderNumber);
     setPendingImageIds(imageIds);
     setPendingFileNames(fileNames);
-    setPendingOrders(initialOrders);
     setView("assign");
   };
 
-  const handleAssignComplete = (assignments: Record<string, string>) => {
-    const newFactura: Factura = {
-      numeroFactura: pendingFactura,
+  const handleAssignComplete = async (orderNumber: string) => {
+    if (savingGroup) return;
+    setSavingGroup(true);
+    setSaveGroupError("");
+
+    const newGroup: OrderGroup = {
+      orderNumber,
       createdAt: Date.now(),
       images: pendingImageIds.map((id, i) => ({
         id,
         name: pendingFileNames[i] || "",
-        numeroOrden: assignments[id] || "",
         previewUrl: `/api/image/${id}`,
       })),
     };
 
-    // Save to server, then update local state
-    fetch("/api/invoice/new", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(newFactura),
-    }).catch(console.error);
+    try {
+      const res = await fetch("/api/order-groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(newGroup),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as
+          | { error?: string }
+          | null;
+        throw new Error(data?.error || "No se pudo guardar la orden.");
+      }
 
-    setFacturas((prev) => [newFactura, ...prev]);
-    setPendingFactura("");
-    setPendingImageIds([]);
-    setPendingFileNames([]);
-    setPendingOrders([]);
-    setView("dashboard");
+      setOrderGroups((prev) => [newGroup, ...prev]);
+      setPendingOrderNumber("");
+      setPendingImageIds([]);
+      setPendingFileNames([]);
+      setView("dashboard");
+    } catch (error) {
+      setSaveGroupError(
+        error instanceof Error
+          ? error.message
+          : "Error de conexión al guardar la orden.",
+      );
+    } finally {
+      setSavingGroup(false);
+    }
   };
 
   const handleNewUpload = () => {
-    setPendingFactura("");
+    setPendingOrderNumber("");
     setPendingImageIds([]);
     setPendingFileNames([]);
-    setPendingOrders([]);
+    setSaveGroupError("");
     setView("upload");
+  };
+
+  const handleBackToDashboard = () => {
+    setPendingOrderNumber("");
+    setPendingImageIds([]);
+    setPendingFileNames([]);
+    setSaveGroupError("");
+    setView("dashboard");
   };
 
   const handleRemoveImage = (index: number) => {
     setPendingImageIds((prev) => prev.filter((_, i) => i !== index));
     setPendingFileNames((prev) => prev.filter((_, i) => i !== index));
-    setPendingOrders((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const handleDeleteFactura = (numeroFactura: string) => {
-    fetch(`/api/invoices/${encodeURIComponent(numeroFactura)}`, {
+  const handleDeleteOrderGroup = (orderNumber: string) => {
+    fetch(`/api/order-groups/${encodeURIComponent(orderNumber)}`, {
       method: "DELETE",
     }).catch(console.error);
 
-    setFacturas((prev) => prev.filter((f) => f.numeroFactura !== numeroFactura));
+    setOrderGroups((prev) =>
+      prev.filter((group) => group.orderNumber !== orderNumber),
+    );
   };
 
   const handleBackToUpload = () => {
+    setSaveGroupError("");
     setView("upload");
   };
 
   return (
     <div className="app-shell">
-      <Navbar view={view} facturaCount={facturas.length} />
+      <Navbar view={view} orderCount={orderGroups.length} />
 
       <main className="app-main">
         {view === "upload" && (
           <UploadView
             onNext={handleUploadNext}
+            onBack={handleBackToDashboard}
             autoOpenCamera={initialScan}
           />
         )}
@@ -135,19 +163,20 @@ export function App() {
           <AssignView
             imageIds={pendingImageIds}
             fileNames={pendingFileNames}
-            numeroFactura={pendingFactura}
-            initialOrders={pendingOrders}
-            onComplete={handleAssignComplete}
+            orderNumber={pendingOrderNumber}
+            onComplete={(orderNumber) => void handleAssignComplete(orderNumber)}
             onBack={handleBackToUpload}
             onRemoveImage={handleRemoveImage}
+            saving={savingGroup}
+            error={saveGroupError}
           />
         )}
 
         {view === "dashboard" && (
           <Dashboard
-            facturas={facturas}
+            orderGroups={orderGroups}
             onNewUpload={handleNewUpload}
-            onDeleteFactura={handleDeleteFactura}
+            onDeleteOrderGroup={handleDeleteOrderGroup}
           />
         )}
       </main>

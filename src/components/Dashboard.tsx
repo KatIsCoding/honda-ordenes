@@ -17,40 +17,39 @@ import {
   Camera,
 } from "lucide-react";
 import { ImageViewer } from "./ImageViewer";
-import type { Factura } from "../types";
+import type { OrderGroup } from "../types";
 
 type OrderStatus = "idle" | "processing" | "complete" | "error";
 
 interface DashboardProps {
-  facturas: Factura[];
+  orderGroups: OrderGroup[];
   onNewUpload: () => void;
-  onDeleteFactura: (numeroFactura: string) => void;
+  onDeleteOrderGroup: (orderNumber: string) => void;
 }
 
 interface TaskInfo {
-  facturaId: string;
+  orderNumber: string;
   status: "queued" | "running" | "done" | "cancelled";
-  orders: {
-    orderId: string;
-    numeroOrden: string;
+  images: {
+    imageId: string;
     status: OrderStatus;
     error?: string;
   }[];
 }
 
 export function Dashboard({
-  facturas,
+  orderGroups,
   onNewUpload,
-  onDeleteFactura,
+  onDeleteOrderGroup,
 }: DashboardProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(
-    new Set(facturas.slice(0, 1).map((f) => f.numeroFactura)),
+    new Set(orderGroups.slice(0, 1).map((group) => group.orderNumber)),
   );
   const [search, setSearch] = useState("");
   const [lightbox, setLightbox] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
-  // Execution state: facturaId -> { running, queued, orderStatuses }
+  // Execution state: orderNumber -> { running, queued, image statuses }
   const [executing, setExecuting] = useState<
     Record<
       string,
@@ -58,18 +57,18 @@ export function Dashboard({
     >
   >({});
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const autoExpandedRef = useRef(facturas.length > 0);
+  const autoExpandedRef = useRef(orderGroups.length > 0);
 
-  // Expand the first invoice once it arrives asynchronously.
+  // Expand the first order once it arrives asynchronously.
   useEffect(() => {
     if (autoExpandedRef.current) return;
-    if (facturas.length > 0) {
+    if (orderGroups.length > 0) {
       autoExpandedRef.current = true;
       setExpandedIds((prev) =>
-        prev.size > 0 ? prev : new Set([facturas[0]!.numeroFactura]),
+        prev.size > 0 ? prev : new Set([orderGroups[0]!.orderNumber]),
       );
     }
-  }, [facturas]);
+  }, [orderGroups]);
 
   const stopPolling = useCallback(() => {
     if (pollingRef.current) {
@@ -92,12 +91,12 @@ export function Dashboard({
       > = {};
       for (const task of tasks) {
         const statuses: Record<string, OrderStatus> = {};
-        for (const order of task.orders) {
-          statuses[order.orderId] = order.status;
+        for (const image of task.images) {
+          statuses[image.imageId] = image.status;
         }
         const active = task.status === "queued" || task.status === "running";
         if (active) hasActive = true;
-        next[task.facturaId] = {
+        next[task.orderNumber] = {
           running: active,
           queued: task.status === "queued",
           statuses,
@@ -131,33 +130,37 @@ export function Dashboard({
     };
   }, [pollTasks, startPolling, stopPolling]);
 
-  const toggle = (id: string) => {
+  const toggle = (orderNumber: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(orderNumber)) next.delete(orderNumber);
+      else next.add(orderNumber);
       return next;
     });
   };
 
-  const executeFactura = useCallback(
-    async (factura: Factura) => {
-      const numFactura = factura.numeroFactura;
+  const executeGroup = useCallback(
+    async (group: OrderGroup) => {
+      const orderNumber = group.orderNumber;
 
       // Initialize optimistically
       const initialStatuses: Record<string, OrderStatus> = {};
-      for (const img of factura.images) {
+      for (const img of group.images) {
         initialStatuses[img.id] = "idle";
       }
       setExecuting((prev) => ({
         ...prev,
-        [numFactura]: { running: true, queued: true, statuses: initialStatuses },
+        [orderNumber]: {
+          running: true,
+          queued: true,
+          statuses: initialStatuses,
+        },
       }));
 
-      setExpandedIds((prev) => new Set([...prev, numFactura]));
+      setExpandedIds((prev) => new Set([...prev, orderNumber]));
 
       try {
-        await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, {
+        await fetch(`/api/tasks/${encodeURIComponent(orderNumber)}`, {
           method: "POST",
         });
       } catch {
@@ -169,10 +172,10 @@ export function Dashboard({
     [startPolling],
   );
 
-  const stopFactura = useCallback(
-    async (numFactura: string) => {
+  const stopGroup = useCallback(
+    async (orderNumber: string) => {
       try {
-        await fetch(`/api/tasks/${encodeURIComponent(numFactura)}`, {
+        await fetch(`/api/tasks/${encodeURIComponent(orderNumber)}`, {
           method: "DELETE",
         });
       } catch {
@@ -183,30 +186,36 @@ export function Dashboard({
     [pollTasks],
   );
 
-  const filtered = facturas.filter(
-    (f) =>
-      f.numeroFactura.toLowerCase().includes(search.toLowerCase()) ||
-      f.images.some((img) =>
-        img.numeroOrden.toLowerCase().includes(search.toLowerCase()),
+  const filtered = orderGroups.filter(
+    (group) =>
+      group.orderNumber.toLowerCase().includes(search.toLowerCase()) ||
+      group.images.some((img) =>
+        img.name.toLowerCase().includes(search.toLowerCase()),
       ),
   );
 
-  const totalImages = facturas.reduce((acc, f) => acc + f.images.length, 0);
+  const totalImages = orderGroups.reduce(
+    (acc, group) => acc + group.images.length,
+    0,
+  );
 
-  const getOrderStatus = (facturaId: string, orderId: string): OrderStatus => {
-    return executing[facturaId]?.statuses?.[orderId] || "idle";
+  const getImageStatus = (
+    orderNumber: string,
+    imageId: string,
+  ): OrderStatus => {
+    return executing[orderNumber]?.statuses?.[imageId] || "idle";
   };
 
-  const isFacturaRunning = (facturaId: string): boolean => {
-    return executing[facturaId]?.running || false;
+  const isGroupRunning = (orderNumber: string): boolean => {
+    return executing[orderNumber]?.running || false;
   };
 
-  const isFacturaQueued = (facturaId: string): boolean => {
-    return executing[facturaId]?.queued || false;
+  const isGroupQueued = (orderNumber: string): boolean => {
+    return executing[orderNumber]?.queued || false;
   };
 
-  const isFacturaDone = (facturaId: string): boolean => {
-    const exec = executing[facturaId];
+  const isGroupDone = (orderNumber: string): boolean => {
+    const exec = executing[orderNumber];
     if (!exec) return false;
     return (
       !exec.running &&
@@ -216,8 +225,8 @@ export function Dashboard({
     );
   };
 
-  const facturaHasErrors = (facturaId: string): boolean => {
-    const exec = executing[facturaId];
+  const groupHasErrors = (orderNumber: string): boolean => {
+    const exec = executing[orderNumber];
     if (!exec) return false;
     return Object.values(exec.statuses).some((s) => s === "error");
   };
@@ -228,10 +237,11 @@ export function Dashboard({
         <div className="dashboard-title-row">
           <div>
             <p className="eyebrow">Panel</p>
-            <h1 className="page-title">Facturas</h1>
+            <h1 className="page-title">Órdenes</h1>
             <p className="page-sub">
-              {facturas.length} factura{facturas.length !== 1 ? "s" : ""} —{" "}
-              {totalImages} imagen{totalImages !== 1 ? "es" : ""}
+              {orderGroups.length}{" "}
+              {orderGroups.length === 1 ? "orden" : "órdenes"} — {totalImages}{" "}
+              {totalImages === 1 ? "imagen" : "imágenes"}
             </p>
           </div>
           <button
@@ -240,12 +250,12 @@ export function Dashboard({
             onClick={onNewUpload}
           >
             <Plus size={18} />
-            Nueva factura
+            Nueva orden
           </button>
         </div>
       </header>
 
-      {facturas.length > 0 && (
+      {orderGroups.length > 0 && (
         <div className="search-wrap animate-fade-up delay-1">
           <Search size={16} className="search-icon" />
           <input
@@ -253,21 +263,21 @@ export function Dashboard({
             className="input search-input"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Buscar por factura u orden..."
+            placeholder="Buscar por N° Orden..."
             autoComplete="off"
             enterKeyHint="search"
           />
         </div>
       )}
 
-      {facturas.length === 0 && (
+      {orderGroups.length === 0 && (
         <div className="empty-state animate-fade-up delay-1">
           <div className="empty-icon">
             <FileText size={34} />
           </div>
-          <p className="empty-title">Sin facturas</p>
+          <p className="empty-title">Sin órdenes</p>
           <p className="empty-sub">
-            Escanea la primera orden y asigna sus números para comenzar.
+            Escanea tu primera orden para comenzar.
           </p>
           <button
             type="button"
@@ -281,15 +291,16 @@ export function Dashboard({
       )}
 
       <div className="factura-list">
-        {filtered.map((factura, fi) => {
-          const isExpanded = expandedIds.has(factura.numeroFactura);
-          const running = isFacturaRunning(factura.numeroFactura);
-          const queued = isFacturaQueued(factura.numeroFactura);
-          const done = isFacturaDone(factura.numeroFactura);
-          const hasErrors = facturaHasErrors(factura.numeroFactura);
+        {filtered.map((group, fi) => {
+          const orderNumber = group.orderNumber;
+          const isExpanded = expandedIds.has(orderNumber);
+          const running = isGroupRunning(orderNumber);
+          const queued = isGroupQueued(orderNumber);
+          const done = isGroupDone(orderNumber);
+          const hasErrors = groupHasErrors(orderNumber);
           return (
             <article
-              key={factura.numeroFactura}
+              key={orderNumber}
               className={`factura-card animate-fade-up ${
                 queued ? "is-queued" : running ? "is-running" : ""
               }`}
@@ -299,7 +310,7 @@ export function Dashboard({
                 <button
                   type="button"
                   className="factura-toggle"
-                  onClick={() => toggle(factura.numeroFactura)}
+                  onClick={() => toggle(orderNumber)}
                   aria-expanded={isExpanded}
                 >
                   <span className="factura-icon">
@@ -308,9 +319,7 @@ export function Dashboard({
 
                   <span className="factura-title-wrap">
                     <span className="factura-title-row">
-                      <span className="factura-number">
-                        {factura.numeroFactura}
-                      </span>
+                      <span className="factura-number">{orderNumber}</span>
                       {queued ? (
                         <Clock size={14} className="status-icon is-queued" />
                       ) : running ? (
@@ -333,27 +342,14 @@ export function Dashboard({
                       ) : null}
                     </span>
                     <span className="factura-meta">
-                      {factura.images.length} imagen
-                      {factura.images.length !== 1 ? "es" : ""} —{" "}
-                      {new Date(factura.createdAt).toLocaleDateString("es-MX", {
+                      {group.images.length}{" "}
+                      {group.images.length === 1 ? "imagen" : "imágenes"} —{" "}
+                      {new Date(group.createdAt).toLocaleDateString("es-MX", {
                         day: "numeric",
                         month: "short",
                         year: "numeric",
                       })}
                     </span>
-                  </span>
-
-                  <span className="factura-badges">
-                    {factura.images.slice(0, 4).map((img) => (
-                      <span key={img.id} className="badge badge-muted">
-                        {img.numeroOrden}
-                      </span>
-                    ))}
-                    {factura.images.length > 4 && (
-                      <span className="badge badge-muted">
-                        +{factura.images.length - 4}
-                      </span>
-                    )}
                   </span>
 
                   <ChevronDown
@@ -374,14 +370,14 @@ export function Dashboard({
                     aria-label={
                       running || queued
                         ? "Detener procesamiento"
-                        : "Ejecutar factura"
+                        : "Ejecutar orden"
                     }
                     onClick={(event) => {
                       event.stopPropagation();
                       if (running || queued) {
-                        void stopFactura(factura.numeroFactura);
+                        void stopGroup(orderNumber);
                       } else {
-                        void executeFactura(factura);
+                        void executeGroup(group);
                       }
                     }}
                   >
@@ -394,11 +390,11 @@ export function Dashboard({
                   <button
                     type="button"
                     className="icon-action-btn factura-delete-btn"
-                    title="Eliminar factura"
-                    aria-label="Eliminar factura"
+                    title="Eliminar orden"
+                    aria-label="Eliminar orden"
                     onClick={(event) => {
                       event.stopPropagation();
-                      setConfirmDelete(factura.numeroFactura);
+                      setConfirmDelete(orderNumber);
                     }}
                   >
                     <Trash2 size={16} />
@@ -409,11 +405,8 @@ export function Dashboard({
               {isExpanded && (
                 <div className="factura-expanded animate-fade-in">
                   <div className="order-grid">
-                    {factura.images.map((img, i) => {
-                      const status = getOrderStatus(
-                        factura.numeroFactura,
-                        img.id,
-                      );
+                    {group.images.map((img, i) => {
+                      const status = getImageStatus(orderNumber, img.id);
                       return (
                         <button
                           type="button"
@@ -447,7 +440,7 @@ export function Dashboard({
                               className={`order-number status-${status}`}
                             >
                               <Image size={12} />
-                              {img.numeroOrden}
+                              {orderNumber}
                             </span>
                             <span className="order-caption">
                               {status === "processing"
@@ -470,7 +463,7 @@ export function Dashboard({
         })}
       </div>
 
-      {search && filtered.length === 0 && facturas.length > 0 && (
+      {search && filtered.length === 0 && orderGroups.length > 0 && (
         <div className="no-results">
           <Search size={30} />
           <p>Sin resultados para "{search}"</p>
@@ -487,15 +480,15 @@ export function Dashboard({
               className="modal-card animate-fade-up"
               role="dialog"
               aria-modal="true"
-              aria-label="Eliminar factura"
+              aria-label="Eliminar orden"
               onClick={(event) => event.stopPropagation()}
             >
               <div className="modal-icon is-danger">
                 <Trash2 size={22} />
               </div>
-              <h3>Eliminar factura</h3>
+              <h3>Eliminar orden</h3>
               <p className="modal-text">
-                ¿Estás seguro de eliminar la factura{" "}
+                ¿Estás seguro de eliminar la orden{" "}
                 <span className="accent-mono">{confirmDelete}</span>? Se
                 eliminarán todas las imágenes asociadas.
               </p>
@@ -512,7 +505,7 @@ export function Dashboard({
                   type="button"
                   className="btn btn-danger"
                   onClick={() => {
-                    onDeleteFactura(confirmDelete);
+                    onDeleteOrderGroup(confirmDelete);
                     setConfirmDelete(null);
                   }}
                 >

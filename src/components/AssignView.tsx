@@ -1,48 +1,41 @@
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
   ChevronLeft,
   ChevronRight,
+  Loader2,
   Tag,
   Trash2,
 } from "lucide-react";
 import { ImageViewer } from "./ImageViewer";
+import { MAX_GROUP_IMAGES } from "../types";
 
 interface AssignViewProps {
   imageIds: string[];
   fileNames: string[];
-  numeroFactura: string;
-  initialOrders?: string[];
-  onComplete: (assignments: Record<string, string>) => void;
+  orderNumber: string;
+  onComplete: (orderNumber: string) => void;
   onBack: () => void;
   onRemoveImage: (index: number) => void;
+  saving?: boolean;
+  error?: string;
 }
 
 export function AssignView({
   imageIds,
   fileNames,
-  numeroFactura,
-  initialOrders = [],
+  orderNumber,
   onComplete,
   onBack,
   onRemoveImage,
+  saving = false,
+  error = "",
 }: AssignViewProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [assignments, setAssignments] = useState<Record<string, string>>(
-    () => {
-      const initial: Record<string, string> = {};
-      imageIds.forEach((id, index) => {
-        const value = initialOrders[index]?.trim();
-        if (value) initial[id] = value;
-      });
-      return initial;
-    },
-  );
-  const [inputValue, setInputValue] = useState(
-    () => initialOrders[0]?.trim() ?? "",
-  );
+  const [orderValue, setOrderValue] = useState(orderNumber);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
 
@@ -52,66 +45,44 @@ export function AssignView({
 
   if (!currentId) return null;
 
-  const assignedCount = Object.keys(assignments).length;
-  const allAssigned = total > 0 && assignedCount === total;
+  const trimmedOrder = orderValue.trim();
 
-  const assignCurrent = () => {
-    const value = inputValue.trim();
-    if (!value) return;
-    setAssignments((prev) => ({ ...prev, [currentId]: value }));
-
-    if (safeIndex < total - 1) {
-      const nextIndex = safeIndex + 1;
-      const nextId = imageIds[nextIndex];
-      setCurrentIndex(nextIndex);
-      setInputValue((nextId && assignments[nextId]) || "");
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
-    } else {
-      setInputValue(value);
-    }
+  const handleSave = () => {
+    if (!trimmedOrder || saving) return;
+    onComplete(trimmedOrder);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      assignCurrent();
+      handleSave();
     }
   };
 
   const goTo = (index: number) => {
     if (index >= 0 && index < total) {
       setCurrentIndex(index);
-      const id = imageIds[index];
-      setInputValue((id && assignments[id]) || "");
       setZoom(1);
       setPan({ x: 0, y: 0 });
     }
   };
 
   const removeImage = (index: number) => {
-    const id = imageIds[index];
-    if (!id) return;
     if (total <= 1) {
       onBack();
       return;
     }
 
-    const nextAssignments = { ...assignments };
-    delete nextAssignments[id];
-
-    const remainingIds = imageIds.filter((_, i) => i !== index);
     const nextIndex =
       safeIndex === index
-        ? Math.min(index, remainingIds.length - 1)
+        ? Math.min(index, total - 2)
         : safeIndex > index
           ? safeIndex - 1
           : safeIndex;
-    const nextId = remainingIds[nextIndex];
 
-    setAssignments(nextAssignments);
     setCurrentIndex(nextIndex);
-    setInputValue((nextId && nextAssignments[nextId]) || "");
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
     onRemoveImage(index);
   };
 
@@ -120,24 +91,23 @@ export function AssignView({
       <header className="page-head assign-head">
         <div className="assign-topline">
           <p className="eyebrow">Paso 2 de 2</p>
-          <button type="button" className="link-btn" onClick={onBack}>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={onBack}
+            disabled={saving}
+          >
             <ArrowLeft size={15} />
             Volver
           </button>
         </div>
-        <h1 className="page-title">Asignar órdenes</h1>
+        <h1 className="page-title">Revisar orden</h1>
         <p className="page-sub">
-          Factura <span className="accent-mono">{numeroFactura}</span> — revisa
-          o asigna un número de orden a cada imagen.
+          N° Orden <span className="accent-mono">{trimmedOrder || "—"}</span> —
+          confirma el número y las imágenes antes de guardar. Este número será
+          el nombre del grupo y de la orden.
         </p>
       </header>
-
-      <div className="progress-bar delay-1 animate-fade-up">
-        <div
-          className={`progress-bar-fill ${allAssigned ? "is-complete" : ""}`}
-          style={{ width: `${total ? (assignedCount / total) * 100 : 0}%` }}
-        />
-      </div>
 
       <div className="assign-layout delay-2 animate-fade-up">
         <div className="assign-preview-col">
@@ -175,10 +145,10 @@ export function AssignView({
               </button>
             </div>
 
-            {assignments[currentId] && (
+            {trimmedOrder && (
               <div className="preview-stamp animate-stamp">
                 <Check size={12} />
-                {assignments[currentId]}
+                {trimmedOrder}
               </div>
             )}
           </div>
@@ -190,45 +160,36 @@ export function AssignView({
           <div className="assign-input-block">
             <label className="field-label" htmlFor="assign-order-input">
               <Tag size={13} />
-              Número de Orden
+              N° Orden
             </label>
             <div className="assign-input-row">
               <input
                 id="assign-order-input"
                 className="input input-mono"
                 type="text"
-                value={inputValue}
-                onChange={(event) => setInputValue(event.target.value)}
+                value={orderValue}
+                onChange={(event) => setOrderValue(event.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder="Ej. 872128"
                 inputMode="numeric"
-                enterKeyHint="next"
+                enterKeyHint="done"
                 autoComplete="off"
                 autoCapitalize="characters"
+                disabled={saving}
               />
-              <button
-                type="button"
-                className="btn btn-primary assign-confirm-btn"
-                onClick={assignCurrent}
-                disabled={!inputValue.trim()}
-                aria-label="Asignar número de orden"
-              >
-                <Check size={20} />
-              </button>
             </div>
             <p className="assign-hint">
-              Escribe o corrige el número y presiona Enter para avanzar.
+              Corrígelo si es necesario y guarda la orden.
             </p>
           </div>
 
           <div className="assign-thumbs-block">
             <p className="thumbs-title">
-              Imágenes ({assignedCount}/{total} asignadas)
+              Imágenes ({total}/{MAX_GROUP_IMAGES})
             </p>
             <div className="assign-thumbs">
               {imageIds.map((id, index) => {
                 const isActive = index === safeIndex;
-                const isAssigned = Boolean(assignments[id]);
                 return (
                   <div
                     key={id}
@@ -251,19 +212,10 @@ export function AssignView({
                         <span className="assign-thumb-name">
                           {fileNames[index]}
                         </span>
-                        {isAssigned ? (
-                          <span className="assign-thumb-order is-assigned">
-                            {assignments[id]}
-                          </span>
-                        ) : (
-                          <span className="assign-thumb-order">
-                            Sin asignar
-                          </span>
-                        )}
+                        <span className="assign-thumb-order">
+                          Imagen {index + 1}
+                        </span>
                       </span>
-                      {isAssigned && (
-                        <Check size={15} className="assign-thumb-check" />
-                      )}
                     </button>
                     <button
                       type="button"
@@ -271,6 +223,7 @@ export function AssignView({
                       onClick={() => removeImage(index)}
                       aria-label="Eliminar imagen"
                       title="Eliminar imagen"
+                      disabled={saving}
                     >
                       <Trash2 size={15} />
                     </button>
@@ -280,19 +233,29 @@ export function AssignView({
             </div>
           </div>
 
+          {error && (
+            <p className="form-error assign-error">
+              <AlertTriangle size={15} />
+              {error}
+            </p>
+          )}
+
           <button
             type="button"
             className="btn btn-primary btn-block btn-lg assign-finish-btn"
-            onClick={() => onComplete(assignments)}
-            disabled={!allAssigned}
+            onClick={handleSave}
+            disabled={!trimmedOrder || saving || total === 0}
           >
-            {allAssigned ? (
+            {saving ? (
               <>
-                Guardar factura
-                <ArrowRight size={19} />
+                <Loader2 size={19} className="animate-spin" />
+                Guardando…
               </>
             ) : (
-              `Asigna las ${total - assignedCount} restantes`
+              <>
+                Guardar orden
+                <ArrowRight size={19} />
+              </>
             )}
           </button>
         </div>

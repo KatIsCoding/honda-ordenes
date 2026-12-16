@@ -2,8 +2,9 @@ import { serve } from "bun";
 import { join } from "path";
 import { mkdir, rename, unlink } from "fs/promises";
 import index from "./index.html";
-import { SQLiteStorage } from "./api/storage";
+import { SQLiteStorage, StorageError } from "./api/storage";
 import { TaskManager } from "./api/tasks";
+import { MAX_GROUP_IMAGES, type OrderGroup } from "./types";
 
 const UPLOADS_DIR = join(import.meta.dir, "..", "uploads");
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
@@ -385,32 +386,122 @@ const server = serve({
 			},
 		},
 
-		"/api/invoice/new": {
-			async POST(req) {
-				const denied = checkAuth(req);
-				if (denied) return denied;
-				const body = await req.json();
-				await storage.SaveInvoice(body);
-				return Response.json({ ok: true });
-			},
-		},
-
-		"/api/invoices/:id": {
-			async DELETE(r: Request & { params: { id: string } }) {
-				const denied = checkAuth(r);
-				if (denied) return denied;
-				await storage.DeleteInvoice(r.params.id);
-				// TODO: Delete the images from disk too
-				return Response.json({ ok: true });
-			},
-		},
-
-		"/api/invoices": {
+		"/api/order-groups": {
 			async GET(req) {
 				const denied = checkAuth(req);
 				if (denied) return denied;
-				const invoices = await storage.GetInvoices();
-				return Response.json(invoices);
+				const groups = await storage.GetOrderGroups();
+				return Response.json(groups);
+			},
+			async POST(req) {
+				const denied = checkAuth(req);
+				if (denied) return denied;
+
+				let body: Record<string, unknown>;
+				try {
+					body = (await req.json()) as Record<string, unknown>;
+				} catch {
+					return Response.json(
+						{ error: "Solicitud inválida." },
+						{ status: 400 },
+					);
+				}
+
+				const orderNumber =
+					typeof body.orderNumber === "string" ? body.orderNumber.trim() : "";
+				if (!orderNumber) {
+					return Response.json(
+						{ error: "El N° Orden es obligatorio." },
+						{ status: 400 },
+					);
+				}
+
+				const rawImages = Array.isArray(body.images) ? body.images : [];
+				if (rawImages.length === 0) {
+					return Response.json(
+						{ error: "Debes agregar al menos una imagen." },
+						{ status: 400 },
+					);
+				}
+				if (rawImages.length > MAX_GROUP_IMAGES) {
+					return Response.json(
+						{ error: `Máximo ${MAX_GROUP_IMAGES} imágenes por orden.` },
+						{ status: 400 },
+					);
+				}
+
+				const images: OrderGroup["images"] = [];
+				for (const raw of rawImages) {
+					if (!raw || typeof raw !== "object") {
+						return Response.json(
+							{ error: "Imagen inválida." },
+							{ status: 400 },
+						);
+					}
+					const id =
+						"id" in raw && typeof raw.id === "string" ? raw.id.trim() : "";
+					if (!id) {
+						return Response.json(
+							{ error: "Imagen inválida." },
+							{ status: 400 },
+						);
+					}
+					const name =
+						"name" in raw && typeof raw.name === "string"
+							? raw.name.trim()
+							: "";
+					images.push({
+						id,
+						name: name || id,
+						previewUrl: `/api/image/${id}`,
+					});
+				}
+
+				if (new Set(images.map((img) => img.id)).size !== images.length) {
+					return Response.json(
+						{ error: "Las imágenes no pueden repetirse." },
+						{ status: 400 },
+					);
+				}
+
+				const createdAt =
+					typeof body.createdAt === "number" &&
+					Number.isFinite(body.createdAt)
+						? body.createdAt
+						: Date.now();
+
+				try {
+					const group: OrderGroup = { orderNumber, images, createdAt };
+					await storage.SaveOrderGroup(group);
+					return Response.json({ ok: true, orderGroup: group }, { status: 201 });
+				} catch (error) {
+					if (error instanceof StorageError) {
+						const status = error.code === "ORDER_GROUP_EXISTS" ? 409 : 400;
+						return Response.json({ error: error.message }, { status });
+					}
+					console.error("Error guardando la orden:", error);
+					return Response.json(
+						{ error: "No se pudo guardar la orden." },
+						{ status: 500 },
+					);
+				}
+			},
+		},
+
+		"/api/order-groups/:id": {
+			async DELETE(req: Request & { params: { id: string } }) {
+				const denied = checkAuth(req);
+				if (denied) return denied;
+				const orderNumber = decodeURIComponent(req.params.id);
+				taskManager.stop(orderNumber);
+				const imageIds = await storage.DeleteOrderGroup(orderNumber);
+				for (const imageId of imageIds) {
+					const imagePath = await resolveImagePath(imageId);
+					if (imagePath) {
+						await unlink(imagePath).catch(() => {});
+					}
+				}
+				return Response.json({ ok: true });
 			},
 		},
 
@@ -426,34 +517,36 @@ const server = serve({
 			async POST(req) {
 				const denied = checkAuth(req);
 				if (denied) return denied;
-				const numeroFactura = decodeURIComponent(req.params.id);
-				const invoices = await storage.GetInvoices();
-				const invoice = invoices.find((i) => i.numeroFactura === numeroFactura);
-				if (!invoice) {
+				const orderNumber = decodeURIComponent(req.params.id);
+				const groups = await storage.GetOrderGroups();
+				const group = groups.find((g) => g.orderNumber === orderNumber);
+				if (!group) {
 					return new Response("Not found", { status: 404 });
 				}
 
 				// Resolve image paths
 				const images = [];
-				for (const img of invoice.images) {
+				for (const img of group.images) {
 					const imagePath = await resolveImagePath(img.id);
 					if (imagePath) {
-						images.push({
-							id: img.id,
-							numeroOrden: img.numeroOrden,
-							imagePath,
-						});
+						images.push({ id: img.id, imagePath });
 					}
 				}
+				if (images.length === 0) {
+					return Response.json(
+						{ error: "No se encontraron imágenes para esta orden." },
+						{ status: 400 },
+					);
+				}
 
-				const task = taskManager.create(numeroFactura, images);
+				const task = taskManager.create(orderNumber, images);
 				return Response.json(task);
 			},
 			async DELETE(req) {
 				const denied = checkAuth(req);
 				if (denied) return denied;
-				const facturaId = decodeURIComponent(req.params.id);
-				const stopped = taskManager.stop(facturaId);
+				const orderNumber = decodeURIComponent(req.params.id);
+				const stopped = taskManager.stop(orderNumber);
 				return Response.json({ ok: stopped });
 			},
 		},
@@ -464,6 +557,12 @@ const server = serve({
 				if (denied) return denied;
 				const formData = await req.formData();
 				const files = formData.getAll("images");
+				if (files.length > MAX_GROUP_IMAGES) {
+					return Response.json(
+						{ error: `Máximo ${MAX_GROUP_IMAGES} imágenes por orden.` },
+						{ status: 400 },
+					);
+				}
 				const ids: string[] = [];
 
 				for (const file of files) {

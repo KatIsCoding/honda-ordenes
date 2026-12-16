@@ -12,10 +12,10 @@ import { useOnlineStatus, usePwaInstall } from "../lib/pwa";
 
 interface NavbarProps {
   view: AppView;
-  facturaCount: number;
+  orderCount: number;
 }
 
-export function Navbar({ facturaCount }: NavbarProps) {
+export function Navbar({ orderCount }: NavbarProps) {
   const online = useOnlineStatus();
   const { canInstall, standalone, isIOS, promptInstall } = usePwaInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -51,11 +51,11 @@ export function Navbar({ facturaCount }: NavbarProps) {
             </span>
           )}
 
-          {facturaCount > 0 && (
-            <span className="nav-pill" title="Facturas guardadas">
+          {orderCount > 0 && (
+            <span className="nav-pill" title="Órdenes guardadas">
               <LayoutDashboard size={13} />
               <span>
-                {facturaCount} factura{facturaCount !== 1 ? "s" : ""}
+                {orderCount} {orderCount === 1 ? "orden" : "órdenes"}
               </span>
             </span>
           )}

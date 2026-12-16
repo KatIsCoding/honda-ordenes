@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Camera,
   CheckCircle2,
@@ -12,14 +13,15 @@ import {
 } from "lucide-react";
 import { CameraCapture } from "./CameraCapture";
 import { blobToFile, decodeImageFile } from "../lib/camera";
+import { MAX_GROUP_IMAGES } from "../types";
 
 interface UploadViewProps {
   onNext: (
-    numeroFactura: string,
+    orderNumber: string,
     imageIds: string[],
     fileNames: string[],
-    initialOrders: string[],
   ) => void;
+  onBack: () => void;
   autoOpenCamera?: boolean;
 }
 
@@ -27,7 +29,7 @@ interface ScanEntry {
   id: string;
   file: File;
   previewUrl: string;
-  numeroOrden: string;
+  detectedOrder: string;
   detected: boolean;
   confidence: number;
   elapsedMs?: number;
@@ -40,8 +42,12 @@ function makeId(): string {
   return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) {
-  const [numeroFactura, setNumeroFactura] = useState("");
+export function UploadView({
+  onNext,
+  onBack,
+  autoOpenCamera = false,
+}: UploadViewProps) {
+  const [orderNumber, setOrderNumber] = useState("");
   const [entries, setEntries] = useState<ScanEntry[]>([]);
   const [cameraOpen, setCameraOpen] = useState(autoOpenCamera);
   const [alignEntryId, setAlignEntryId] = useState<string | null>(null);
@@ -72,10 +78,19 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
     if (imageFiles.length === 0) return;
 
     setUploadError("");
+    const remaining = MAX_GROUP_IMAGES - entriesRef.current.length;
+    if (remaining <= 0) {
+      setUploadError(`Máximo ${MAX_GROUP_IMAGES} imágenes por orden.`);
+      return;
+    }
+
+    const accepted = imageFiles.slice(0, remaining);
+    const skipped = imageFiles.length - accepted.length;
+
     setPreparing(true);
     let failed = 0;
 
-    for (const file of imageFiles) {
+    for (const file of accepted) {
       let frameUrl: string | null = null;
       try {
         const decoded = await decodeImageFile(file);
@@ -84,17 +99,23 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
           decoded.blob,
           `orden-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
         );
-        setEntries((prev) => [
-          ...prev,
-          {
-            id: makeId(),
-            file: normalized,
-            previewUrl: decoded.frameUrl,
-            numeroOrden: "",
-            detected: false,
-            confidence: 0,
-          },
-        ]);
+        setEntries((prev) => {
+          if (prev.length >= MAX_GROUP_IMAGES) {
+            URL.revokeObjectURL(decoded.frameUrl);
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: makeId(),
+              file: normalized,
+              previewUrl: decoded.frameUrl,
+              detectedOrder: "",
+              detected: false,
+              confidence: 0,
+            },
+          ];
+        });
       } catch {
         if (frameUrl) URL.revokeObjectURL(frameUrl);
         failed++;
@@ -102,7 +123,11 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
     }
 
     setPreparing(false);
-    if (failed > 0) {
+    if (skipped > 0) {
+      setUploadError(
+        `Solo puedes guardar hasta ${MAX_GROUP_IMAGES} imágenes por orden.`,
+      );
+    } else if (failed > 0) {
       setUploadError(
         `${failed} imagen${failed === 1 ? "" : "es"} no se pudo leer. Intenta con otra foto.`,
       );
@@ -135,17 +160,29 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
       confidence: number;
       elapsedMs?: number;
     }) => {
+      setCameraOpen(false);
+      if (entriesRef.current.length >= MAX_GROUP_IMAGES) {
+        setUploadError(`Máximo ${MAX_GROUP_IMAGES} imágenes por orden.`);
+        return;
+      }
+
       const entry: ScanEntry = {
         id: makeId(),
         file: result.file,
         previewUrl: URL.createObjectURL(result.file),
-        numeroOrden: result.numeroOrden,
-        detected: Boolean(result.numeroOrden),
+        detectedOrder: result.numeroOrden.trim(),
+        detected: Boolean(result.numeroOrden.trim()),
         confidence: result.confidence,
         elapsedMs: result.elapsedMs,
       };
-      setEntries((prev) => [...prev, entry]);
-      setCameraOpen(false);
+      setEntries((prev) =>
+        prev.length >= MAX_GROUP_IMAGES ? prev : [...prev, entry],
+      );
+      if (result.numeroOrden.trim()) {
+        setOrderNumber((prev) =>
+          prev.trim() ? prev : result.numeroOrden.trim(),
+        );
+      }
       setUploadError("");
     },
     [],
@@ -160,21 +197,23 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
       elapsedMs?: number;
     }) => {
       if (!alignEntryId) return;
+      const detectedOrder = result.numeroOrden.trim();
       setEntries((prev) =>
         prev.map((entry) =>
           entry.id === alignEntryId
             ? {
                 ...entry,
-                file: result.file,
-                numeroOrden: result.numeroOrden || entry.numeroOrden,
-                detected:
-                  Boolean(result.numeroOrden) || entry.detected,
-                confidence: result.confidence || entry.confidence,
+                detectedOrder,
+                detected: Boolean(detectedOrder),
+                confidence: result.confidence,
                 elapsedMs: result.elapsedMs ?? entry.elapsedMs,
               }
             : entry,
         ),
       );
+      if (detectedOrder) {
+        setOrderNumber((prev) => (prev.trim() ? prev : detectedOrder));
+      }
       setAlignEntryId(null);
     },
     [alignEntryId],
@@ -188,22 +227,8 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
     });
   }, []);
 
-  const updateEntryOrder = useCallback((id: string, value: string) => {
-    setEntries((prev) =>
-      prev.map((entry) =>
-        entry.id === id
-          ? {
-              ...entry,
-              numeroOrden: value,
-              detected: entry.detected && Boolean(value.trim()),
-            }
-          : entry,
-      ),
-    );
-  }, []);
-
   const handleSubmit = useCallback(async () => {
-    if (!numeroFactura.trim() || entries.length === 0 || uploading) return;
+    if (!orderNumber.trim() || entries.length === 0 || uploading) return;
     setUploading(true);
     setUploadError("");
 
@@ -218,7 +243,12 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
         body: formData,
       });
       if (!res.ok) {
-        throw new Error("No se pudieron subir las imágenes.");
+        const data = (await res.json().catch(() => null)) as
+          | { error?: string }
+          | null;
+        throw new Error(
+          data?.error || "No se pudieron subir las imágenes.",
+        );
       }
       const data = (await res.json()) as { ids?: string[] };
       if (!Array.isArray(data.ids) || data.ids.length !== entries.length) {
@@ -226,10 +256,9 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
       }
 
       onNext(
-        numeroFactura.trim(),
+        orderNumber.trim(),
         data.ids,
         entries.map((entry) => entry.file.name),
-        entries.map((entry) => entry.numeroOrden.trim()),
       );
     } catch (error) {
       setUploadError(
@@ -239,41 +268,58 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
       );
       setUploading(false);
     }
-  }, [entries, numeroFactura, onNext, uploading]);
+  }, [entries, orderNumber, onNext, uploading]);
 
   const alignEntry = alignEntryId
     ? entries.find((entry) => entry.id === alignEntryId) ?? null
     : null;
-  const canSubmit = numeroFactura.trim().length > 0 && entries.length > 0;
+  const canSubmit = orderNumber.trim().length > 0 && entries.length > 0;
+  const atImageLimit = entries.length >= MAX_GROUP_IMAGES;
 
   return (
     <div className="upload-view page">
       <header className="page-head animate-fade-up">
-        <p className="eyebrow">Paso 1 de 2</p>
+        <div className="assign-topline">
+          <p className="eyebrow">Paso 1 de 2</p>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={onBack}
+            aria-label="Volver al panel"
+          >
+            <ArrowLeft size={15} />
+            Volver al panel
+          </button>
+        </div>
         <h1 className="page-title">Escanear órdenes</h1>
         <p className="page-sub">
-          Toma una foto de la orden completa y coloca el recuadro «N° Orden» con
-          su número en la marca dorada. El número se lee en tu dispositivo.
+          Toma hasta {MAX_GROUP_IMAGES} fotos de la orden completa y coloca el
+          recuadro «N° Orden» con su número en la marca dorada. El número se lee
+          en tu dispositivo y será el nombre del grupo y de la orden.
         </p>
       </header>
 
       <section className="card upload-card animate-fade-up delay-1">
-        <label className="field-label" htmlFor="factura-numero">
+        <label className="field-label" htmlFor="order-number">
           <Hash size={14} />
-          Número de Factura
+          N° Orden
         </label>
         <input
-          id="factura-numero"
+          id="order-number"
           className="input input-lg"
           type="text"
-          value={numeroFactura}
-          onChange={(event) => setNumeroFactura(event.target.value)}
-          placeholder="Ej. FAC-2026-001"
+          value={orderNumber}
+          onChange={(event) => setOrderNumber(event.target.value)}
+          placeholder="Ej. 872128"
+          inputMode="numeric"
           autoComplete="off"
           autoCapitalize="characters"
           enterKeyHint="next"
           disabled={uploading}
         />
+        <p className="assign-hint">
+          Este número identifica al grupo y a la orden.
+        </p>
       </section>
 
       <section
@@ -291,7 +337,7 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
           type="button"
           className="scan-btn scan-btn-primary"
           onClick={() => setCameraOpen(true)}
-          disabled={preparing || uploading}
+          disabled={preparing || uploading || atImageLimit}
         >
           <span className="scan-btn-icon">
             <Camera size={24} />
@@ -306,7 +352,7 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
           type="button"
           className="scan-btn scan-btn-secondary"
           onClick={() => galleryInputRef.current?.click()}
-          disabled={preparing || uploading}
+          disabled={preparing || uploading || atImageLimit}
         >
           <span className="scan-btn-icon">
             <Images size={22} />
@@ -332,101 +378,118 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
             Preparando imágenes…
           </p>
         )}
+
+        {atImageLimit && !preparing && (
+          <p className="scan-preparing">
+            <CheckCircle2 size={15} />
+            Máximo {MAX_GROUP_IMAGES} imágenes por orden alcanzado.
+          </p>
+        )}
       </section>
 
       {entries.length > 0 && (
         <section className="entries-section animate-fade-up delay-3">
           <div className="entries-head">
             <h2>
-              Órdenes escaneadas
-              <span className="count-pill">{entries.length}</span>
+              Imágenes escaneadas
+              <span className="count-pill">
+                {entries.length}/{MAX_GROUP_IMAGES}
+              </span>
             </h2>
           </div>
 
           <div className="entry-list">
-            {entries.map((entry, index) => (
-              <article
-                key={entry.id}
-                className="entry-card animate-fade-up"
-                style={{ animationDelay: `${index * 0.04}s` }}
-              >
-                <div className="entry-thumb-wrap">
-                  <img
-                    src={entry.previewUrl}
-                    alt={`Orden ${index + 1}`}
-                    className="entry-thumb"
-                  />
-                  <span className="entry-index">{index + 1}</span>
-                </div>
-
-                <div className="entry-body">
-                  <label
-                    className="entry-label"
-                    htmlFor={`entry-order-${entry.id}`}
-                  >
-                    N° Orden
-                  </label>
-                  <input
-                    id={`entry-order-${entry.id}`}
-                    className="input entry-input"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    enterKeyHint="next"
-                    placeholder="Sin número"
-                    value={entry.numeroOrden}
-                    onChange={(event) =>
-                      updateEntryOrder(entry.id, event.target.value)
-                    }
-                    disabled={uploading}
-                  />
-                  <div className="entry-meta">
-                    {entry.detected ? (
-                      <span className="badge badge-success">
-                        <CheckCircle2 size={12} />
-                        Detectado
-                        {entry.confidence
-                          ? ` ${Math.round(entry.confidence)}%`
-                          : ""}
-                      </span>
-                    ) : entry.numeroOrden.trim() ? (
-                      <span className="badge badge-muted">Manual</span>
-                    ) : (
-                      <span className="badge badge-warn">
-                        <AlertTriangle size={12} />
-                        Sin número
-                      </span>
-                    )}
-
-                    <button
-                      type="button"
-                      className="entry-detect-btn"
-                      onClick={() => setAlignEntryId(entry.id)}
-                      disabled={uploading}
-                    >
-                      <ScanLine size={15} />
-                      Leer con guía
-                    </button>
-
-                    {entry.elapsedMs !== undefined && (
-                      <span className="entry-perf">
-                        PADDLE · {(entry.elapsedMs / 1000).toFixed(1)} s
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  className="entry-remove-btn"
-                  onClick={() => removeEntry(entry.id)}
-                  aria-label="Quitar imagen"
-                  disabled={uploading}
+            {entries.map((entry, index) => {
+              const detectedDiffers =
+                Boolean(entry.detectedOrder) &&
+                entry.detectedOrder !== orderNumber.trim();
+              return (
+                <article
+                  key={entry.id}
+                  className="entry-card animate-fade-up"
+                  style={{ animationDelay: `${index * 0.04}s` }}
                 >
-                  <X size={18} />
-                </button>
-              </article>
-            ))}
+                  <div className="entry-thumb-wrap">
+                    <img
+                      src={entry.previewUrl}
+                      alt={`Imagen ${index + 1}`}
+                      className="entry-thumb"
+                    />
+                    <span className="entry-index">{index + 1}</span>
+                  </div>
+
+                  <div className="entry-body">
+                    <p className="entry-filename">{entry.file.name}</p>
+                    <div className="entry-meta">
+                      {entry.detected ? (
+                        <span
+                          className={`badge ${
+                            detectedDiffers ? "badge-warn" : "badge-success"
+                          }`}
+                        >
+                          {detectedDiffers ? (
+                            <AlertTriangle size={12} />
+                          ) : (
+                            <CheckCircle2 size={12} />
+                          )}
+                          Detectado {entry.detectedOrder}
+                          {entry.confidence
+                            ? ` · ${Math.round(entry.confidence)}%`
+                            : ""}
+                        </span>
+                      ) : orderNumber.trim() ? (
+                        <span className="badge badge-muted">
+                          <ScanLine size={12} />
+                          Sin lectura
+                        </span>
+                      ) : (
+                        <span className="badge badge-warn">
+                          <AlertTriangle size={12} />
+                          Sin número
+                        </span>
+                      )}
+
+                      {detectedDiffers && (
+                        <button
+                          type="button"
+                          className="entry-use-btn"
+                          onClick={() => setOrderNumber(entry.detectedOrder)}
+                          disabled={uploading}
+                        >
+                          Usar este número
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="entry-detect-btn"
+                        onClick={() => setAlignEntryId(entry.id)}
+                        disabled={uploading}
+                      >
+                        <ScanLine size={15} />
+                        Leer con guía
+                      </button>
+
+                      {entry.elapsedMs !== undefined && (
+                        <span className="entry-perf">
+                          PADDLE · {(entry.elapsedMs / 1000).toFixed(1)} s
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="entry-remove-btn"
+                    onClick={() => removeEntry(entry.id)}
+                    aria-label="Quitar imagen"
+                    disabled={uploading}
+                  >
+                    <X size={18} />
+                  </button>
+                </article>
+              );
+            })}
           </div>
         </section>
       )}
@@ -459,9 +522,9 @@ export function UploadView({ onNext, autoOpenCamera = false }: UploadViewProps) 
           </button>
           {!canSubmit && !uploading && (
             <p className="upload-footer-hint">
-              {!numeroFactura.trim()
-                ? "Ingresa el número de factura"
-                : "Escanea o sube al menos una orden"}
+              {!orderNumber.trim()
+                ? "Ingresa el N° Orden"
+                : "Escanea o sube al menos una imagen"}
             </p>
           )}
         </div>

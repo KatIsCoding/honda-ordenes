@@ -3,23 +3,28 @@ import type { SQLiteStorage } from "./storage";
 
 export type OrderStatus = "idle" | "processing" | "complete" | "error";
 
-export interface TaskOrderStatus {
-	orderId: string;
-	numeroOrden: string;
+export interface TaskImageStatus {
+	imageId: string;
 	status: OrderStatus;
 	error?: string;
 }
 
 export interface Task {
-	facturaId: string;
+	/** Order number, which is both the group name and the order name. */
+	orderNumber: string;
 	status: "queued" | "running" | "done" | "cancelled";
-	orders: TaskOrderStatus[];
+	images: TaskImageStatus[];
 	createdAt: number;
 }
 
 interface QueuedTask {
-	facturaId: string;
-	images: { id: string; numeroOrden: string; imagePath: string }[];
+	orderNumber: string;
+	images: { id: string; imagePath: string }[];
+}
+
+export interface TaskManagerDeps {
+	launchBrowser?: typeof launchBrowser;
+	executeOrder?: typeof executeOrder;
 }
 
 export class TaskManager {
@@ -28,12 +33,16 @@ export class TaskManager {
 	private processing = false;
 	private abortControllers = new Map<string, AbortController>();
 	private storage: SQLiteStorage;
+	private launchBrowserFn: typeof launchBrowser;
+	private executeOrderFn: typeof executeOrder;
 
-	constructor(storage: SQLiteStorage) {
+	constructor(storage: SQLiteStorage, deps: TaskManagerDeps = {}) {
 		this.storage = storage;
-		// Load persisted tasks from DB
+		this.launchBrowserFn = deps.launchBrowser ?? launchBrowser;
+		this.executeOrderFn = deps.executeOrder ?? executeOrder;
+		// Load persisted tasks from the new order group tasks table.
 		for (const task of storage.GetTasks()) {
-			this.tasks.set(task.facturaId, task);
+			this.tasks.set(task.orderNumber, task);
 		}
 	}
 
@@ -41,57 +50,62 @@ export class TaskManager {
 		return Array.from(this.tasks.values());
 	}
 
-	get(facturaId: string): Task | undefined {
-		return this.tasks.get(facturaId);
+	get(orderNumber: string): Task | undefined {
+		return this.tasks.get(orderNumber);
 	}
 
 	create(
-		facturaId: string,
-		images: { id: string; numeroOrden: string; imagePath: string }[],
+		orderNumber: string,
+		images: { id: string; imagePath: string }[],
 	): Task {
 		// Don't create duplicate tasks
-		const existing = this.tasks.get(facturaId);
-		if (existing && (existing.status === "queued" || existing.status === "running")) {
+		const existing = this.tasks.get(orderNumber);
+		if (
+			existing &&
+			(existing.status === "queued" || existing.status === "running")
+		) {
 			return existing;
 		}
 
-		// Preserve order statuses from a previous incomplete run
-		const prevOrders = existing?.orders;
+		// Preserve image statuses from a previous incomplete run
+		const prevImages = existing?.images;
 
 		const task: Task = {
-			facturaId,
+			orderNumber,
 			status: "queued",
-			orders: images.map((img) => {
-				const prev = prevOrders?.find((o) => o.orderId === img.id);
+			images: images.map((img) => {
+				const prev = prevImages?.find((o) => o.imageId === img.id);
 				return {
-					orderId: img.id,
-					numeroOrden: img.numeroOrden,
-					status: prev?.status === "complete" ? "complete" as const : "idle" as const,
+					imageId: img.id,
+					status:
+						prev?.status === "complete"
+							? ("complete" as const)
+							: ("idle" as const),
 				};
 			}),
 			createdAt: existing?.createdAt ?? Date.now(),
 		};
 
-		this.tasks.set(facturaId, task);
+		this.tasks.set(orderNumber, task);
 		this.storage.SaveTask(task);
-		this.queue.push({ facturaId, images });
+		this.queue.push({ orderNumber, images });
 		this.processQueue();
 		return task;
 	}
 
-	stop(facturaId: string): boolean {
-		const task = this.tasks.get(facturaId);
+	stop(orderNumber: string): boolean {
+		const task = this.tasks.get(orderNumber);
 		if (!task) return false;
 
 		if (task.status === "queued") {
 			task.status = "cancelled";
-			this.queue = this.queue.filter((q) => q.facturaId !== facturaId);
+			this.queue = this.queue.filter((q) => q.orderNumber !== orderNumber);
 			this.storage.SaveTask(task);
 			return true;
 		}
 
 		if (task.status === "running") {
-			const controller = this.abortControllers.get(facturaId);
+			const controller = this.abortControllers.get(orderNumber);
 			if (controller) {
 				controller.abort();
 			}
@@ -109,16 +123,16 @@ export class TaskManager {
 
 		while (this.queue.length > 0) {
 			const queued = this.queue.shift()!;
-			const task = this.tasks.get(queued.facturaId);
+			const task = this.tasks.get(queued.orderNumber);
 			if (!task || task.status === "cancelled") continue;
 
 			const controller = new AbortController();
-			this.abortControllers.set(queued.facturaId, controller);
+			this.abortControllers.set(queued.orderNumber, controller);
 
 			task.status = "running";
 
-			// If all orders are already complete, skip straight to done
-			if (task.orders.every((o) => o.status === "complete")) {
+			// If all images are already complete, skip straight to done
+			if (task.images.every((image) => image.status === "complete")) {
 				task.status = "done";
 				this.storage.SaveTask(task);
 				continue;
@@ -128,38 +142,117 @@ export class TaskManager {
 
 			let browserCtx: Awaited<ReturnType<typeof launchBrowser>> | undefined;
 			try {
-				browserCtx = await launchBrowser();
+				browserCtx = await this.launchBrowserFn();
 				const { context } = browserCtx;
 
-				for (const img of queued.images) {
+				const imageIdByPath = new Map(
+					queued.images.map((img) => [img.imagePath, img.id] as const),
+				);
+				const statusForPath = (imagePath: string) => {
+					const imageId = imageIdByPath.get(imagePath);
+					return imageId
+						? task.images.find((entry) => entry.imageId === imageId)
+						: undefined;
+				};
+
+				let lastError: unknown;
+
+				for (let attempt = 1; attempt <= 3; attempt++) {
 					if (controller.signal.aborted) break;
 
-					const order = task.orders.find((o) => o.orderId === img.id);
+					const pending = queued.images.filter((img) => {
+						const status = task.images.find(
+							(entry) => entry.imageId === img.id,
+						);
+						return status?.status !== "complete";
+					});
+					if (pending.length === 0) break;
 
-					// Skip already completed orders from a previous partial run
-					if (order?.status === "complete") continue;
-
-					if (order) order.status = "processing";
-
-					let lastErr: unknown;
-					for (let attempt = 1; attempt <= 3; attempt++) {
-						try {
-							await executeOrder(img.numeroOrden, context, img.imagePath);
-							if (order) order.status = "complete";
-							lastErr = undefined;
-							break;
-						} catch (err) {
-							lastErr = err;
-							console.error(`Task order error (attempt ${attempt}/3):`, err);
+					for (const img of pending) {
+						const status = task.images.find(
+							(entry) => entry.imageId === img.id,
+						);
+						if (status) {
+							status.status = "processing";
+							delete status.error;
 						}
 					}
-					if (lastErr && order) {
-						order.status = "error";
-						order.error = lastErr instanceof Error ? lastErr.message : String(lastErr);
+					this.storage.SaveTask(task);
+
+					try {
+						// All images in the group are sent to the same order
+						// number in one browser session.
+						await this.executeOrderFn(
+							queued.orderNumber,
+							context,
+							pending.map((img) => img.imagePath),
+							{
+								signal: controller.signal,
+								onImageComplete: (imagePath) => {
+									const status = statusForPath(imagePath);
+									if (status) {
+										status.status = "complete";
+										delete status.error;
+									}
+									this.storage.SaveTask(task);
+								},
+								onImageError: (imagePath, error) => {
+									const status = statusForPath(imagePath);
+									if (status) {
+										status.status = "error";
+										status.error =
+											error instanceof Error
+												? error.message
+												: String(error);
+									}
+									this.storage.SaveTask(task);
+								},
+							},
+						);
+					} catch (err) {
+						lastError = err;
+						console.error(
+							`Task order error (attempt ${attempt}/3):`,
+							err,
+						);
 					}
 
-					// Persist after each order completes
-					this.storage.SaveTask(task);
+					const allComplete = queued.images.every((img) => {
+						const status = task.images.find(
+							(entry) => entry.imageId === img.id,
+						);
+						return status?.status === "complete";
+					});
+					if (allComplete) break;
+				}
+
+				if (controller.signal.aborted) {
+					for (const img of queued.images) {
+						const status = task.images.find(
+							(entry) => entry.imageId === img.id,
+						);
+						if (status && status.status !== "complete") {
+							status.status = "idle";
+							delete status.error;
+						}
+					}
+				} else {
+					for (const img of queued.images) {
+						const status = task.images.find(
+							(entry) => entry.imageId === img.id,
+						);
+						if (status && status.status !== "complete") {
+							status.status = "error";
+							if (!status.error) {
+								status.error =
+									lastError instanceof Error
+										? lastError.message
+										: lastError
+											? String(lastError)
+											: "No se pudo subir la imagen.";
+							}
+						}
+					}
 				}
 
 				if (task.status === "running") {
@@ -171,7 +264,7 @@ export class TaskManager {
 					task.status = "done";
 				}
 			} finally {
-				this.abortControllers.delete(queued.facturaId);
+				this.abortControllers.delete(queued.orderNumber);
 				this.storage.SaveTask(task);
 				await browserCtx?.browser.close().catch(() => {});
 			}
