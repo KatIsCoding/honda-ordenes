@@ -91,6 +91,366 @@ interface AlignView {
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 6;
 
+const SOFTWARE_ZOOM_MIN = 1;
+const SOFTWARE_ZOOM_MAX = 3;
+const SOFTWARE_ZOOM_STEP = 0.25;
+const HARDWARE_ZOOM_FALLBACK_STEP = 0.1;
+
+interface CameraZoomInfo {
+  mode: "hardware" | "software";
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+}
+
+function snapZoomValue(
+  value: number,
+  min: number,
+  max: number,
+  step: number,
+): number {
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 0.1;
+  const clamped = Math.min(max, Math.max(min, value));
+  const steps = Math.round((clamped - min) / safeStep);
+  const snapped = min + steps * safeStep;
+  return Number(Math.min(max, Math.max(min, snapped)).toFixed(4));
+}
+
+function makeSoftwareZoomInfo(value = SOFTWARE_ZOOM_MIN): CameraZoomInfo {
+  return {
+    mode: "software",
+    min: SOFTWARE_ZOOM_MIN,
+    max: SOFTWARE_ZOOM_MAX,
+    step: SOFTWARE_ZOOM_STEP,
+    value: snapZoomValue(
+      value,
+      SOFTWARE_ZOOM_MIN,
+      SOFTWARE_ZOOM_MAX,
+      SOFTWARE_ZOOM_STEP,
+    ),
+  };
+}
+
+function formatZoomLabel(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  if (Number.isInteger(rounded)) return `${rounded}×`;
+  if (Math.round(rounded * 10) === rounded * 10) {
+    return `${rounded.toFixed(1)}×`;
+  }
+  return `${rounded.toFixed(2)}×`;
+}
+
+function cameraErrorName(error: unknown): string {
+  return typeof error === "object" && error && "name" in error
+    ? String((error as { name: unknown }).name)
+    : "";
+}
+
+function isConstraintFallbackError(name: string): boolean {
+  return (
+    name === "OverconstrainedError" ||
+    name === "ConstraintNotSatisfiedError" ||
+    name === "NotFoundError"
+  );
+}
+
+function isZoomAccessError(name: string): boolean {
+  return (
+    name === "NotAllowedError" ||
+    name === "PermissionDeniedError" ||
+    name === "NotSupportedError" ||
+    name === "TypeError"
+  );
+}
+
+interface CameraLensInfo {
+  deviceId: string;
+  label: string;
+  zoomMin: number | null;
+  zoomMax: number | null;
+  zoomStep: number | null;
+  wideLabel: boolean;
+}
+
+interface CameraPreference {
+  deviceId: string;
+  signature: string;
+}
+
+const PREFERRED_REAR_CAMERA_KEY = "honda-preferred-rear-camera-v1";
+let memoryCameraPreference: CameraPreference | null = null;
+
+function readCameraPreference(): CameraPreference | null {
+  if (memoryCameraPreference) return memoryCameraPreference;
+  try {
+    const raw = localStorage.getItem(PREFERRED_REAR_CAMERA_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CameraPreference> | null;
+    if (
+      parsed &&
+      typeof parsed.deviceId === "string" &&
+      parsed.deviceId &&
+      typeof parsed.signature === "string" &&
+      parsed.signature
+    ) {
+      memoryCameraPreference = {
+        deviceId: parsed.deviceId,
+        signature: parsed.signature,
+      };
+      return memoryCameraPreference;
+    }
+  } catch {
+    // localStorage may be unavailable (private mode / permissions).
+  }
+  return null;
+}
+
+function writeCameraPreference(preference: CameraPreference): void {
+  memoryCameraPreference = preference;
+  try {
+    localStorage.setItem(PREFERRED_REAR_CAMERA_KEY, JSON.stringify(preference));
+  } catch {
+    // In-memory preference still works for the current session.
+  }
+}
+
+function clearCameraPreference(): void {
+  memoryCameraPreference = null;
+  try {
+    localStorage.removeItem(PREFERRED_REAR_CAMERA_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function makeDevicesSignature(devices: MediaDeviceInfo[]): string {
+  return devices
+    .filter((device) => device.kind === "videoinput")
+    .map((device) => `${device.deviceId}:${device.label}`)
+    .sort()
+    .join("|");
+}
+
+function looksLikeFrontCameraLabel(label: string): boolean {
+  return /(front|user|selfie|delantera|frontal|face|avant|vorne)/i.test(label);
+}
+
+function looksLikeRearCameraLabel(label: string): boolean {
+  return /(back|rear|environment|trasera|posterior|traseira|arrière|rück)/i.test(
+    label,
+  );
+}
+
+function looksLikeWideAngleLabel(label: string): boolean {
+  return /(ultra[\s-]?wide|super[\s-]?wide|wide[\s-]?angle|gran\s+angular|ultra\s+angular|0\.[456]\s*[x×]?)/i.test(
+    label,
+  );
+}
+
+function getZoomRange(
+  track: MediaStreamTrack | undefined,
+): { min: number; max: number; step: number } | null {
+  if (!track?.getCapabilities) return null;
+  try {
+    const capabilities = track.getCapabilities() as MediaTrackCapabilities & {
+      zoom?: { min?: number; max?: number; step?: number };
+    };
+    const zoom = capabilities.zoom;
+    if (
+      !zoom ||
+      typeof zoom.min !== "number" ||
+      typeof zoom.max !== "number" ||
+      !Number.isFinite(zoom.min) ||
+      !Number.isFinite(zoom.max) ||
+      zoom.min <= 0 ||
+      zoom.max <= zoom.min
+    ) {
+      return null;
+    }
+    const step =
+      typeof zoom.step === "number" &&
+      Number.isFinite(zoom.step) &&
+      zoom.step > 0
+        ? zoom.step
+        : HARDWARE_ZOOM_FALLBACK_STEP;
+    return { min: zoom.min, max: zoom.max, step };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Requests a rear/front camera while explicitly asking Chromium for native
+ * zoom (PTZ) access. If zoom access or the ideal resolution is unavailable,
+ * progressively falls back to a normal camera stream so the scanner still
+ * works with digital zoom.
+ */
+async function requestCameraStream(
+  mode: FacingMode,
+  options: { exactDeviceId?: string } = {},
+): Promise<MediaStream> {
+  const getStream = (video: MediaTrackConstraints | boolean) =>
+    navigator.mediaDevices.getUserMedia({ audio: false, video });
+  const zoomAccess = { zoom: true };
+  const exactDeviceId = options.exactDeviceId;
+  const base = exactDeviceId
+    ? {
+        deviceId: { exact: exactDeviceId },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      }
+    : {
+        facingMode: { ideal: mode },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      };
+
+  const attempts: Array<MediaTrackConstraints | boolean> = exactDeviceId
+    ? [
+        { ...base, ...zoomAccess } as MediaTrackConstraints,
+        base as MediaTrackConstraints,
+        {
+          deviceId: { exact: exactDeviceId },
+          ...zoomAccess,
+        } as MediaTrackConstraints,
+        { deviceId: { exact: exactDeviceId } } as MediaTrackConstraints,
+      ]
+    : [
+        { ...base, ...zoomAccess } as MediaTrackConstraints,
+        base as MediaTrackConstraints,
+        { ...zoomAccess } as MediaTrackConstraints,
+        true,
+      ];
+
+  let lastError: unknown;
+  for (let index = 0; index < attempts.length; index++) {
+    try {
+      return await getStream(attempts[index]!);
+    } catch (error) {
+      lastError = error;
+      const name = cameraErrorName(error);
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        // The first attempt may fail only because zoom/PTZ permission was
+        // denied; retry once without zoom. A denied camera permission will
+        // fail again on the retry and stop here.
+        if (index === 0) continue;
+        throw error;
+      }
+      if (
+        !isConstraintFallbackError(name) &&
+        name !== "NotSupportedError" &&
+        name !== "TypeError"
+      ) {
+        throw error;
+      }
+    }
+  }
+  throw lastError ?? new Error("No se pudo abrir la cámara.");
+}
+
+async function probeCameraLens(
+  device: MediaDeviceInfo,
+  mode: FacingMode,
+): Promise<CameraLensInfo | null> {
+  let stream: MediaStream | null = null;
+  const request = requestCameraStream(mode, {
+    exactDeviceId: device.deviceId,
+  });
+  try {
+    const timeout = new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), 2500);
+    });
+    stream = await Promise.race([request, timeout]);
+    if (!stream) {
+      void request
+        .then((lateStream) => {
+          for (const track of lateStream.getTracks()) track.stop();
+        })
+        .catch(() => {});
+      return null;
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) return null;
+    const settings = track.getSettings?.() as
+      | { facingMode?: string }
+      | undefined;
+    if (
+      mode === "environment" &&
+      settings?.facingMode &&
+      settings.facingMode !== "environment"
+    ) {
+      return null;
+    }
+    const range = getZoomRange(track);
+    const label = device.label || "";
+    return {
+      deviceId: device.deviceId,
+      label,
+      zoomMin: range?.min ?? null,
+      zoomMax: range?.max ?? null,
+      zoomStep: range?.step ?? null,
+      wideLabel: looksLikeWideAngleLabel(label),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (stream) {
+      for (const track of stream.getTracks()) track.stop();
+    }
+  }
+}
+
+function chooseBestRearLens(
+  initial: CameraLensInfo,
+  candidates: CameraLensInfo[],
+): CameraLensInfo {
+  let best = initial;
+  for (const candidate of candidates) {
+    const bestMin = best.zoomMin;
+    const candidateMin = candidate.zoomMin;
+    const hasLowerMinimum =
+      candidateMin !== null &&
+      (bestMin === null || candidateMin < bestMin - 0.01);
+    if (hasLowerMinimum) {
+      best = candidate;
+      continue;
+    }
+    if (
+      candidate.wideLabel &&
+      !best.wideLabel &&
+      (candidateMin === null ||
+        bestMin === null ||
+        candidateMin <= bestMin + 0.01)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+async function applyTrackZoom(
+  track: MediaStreamTrack,
+  value: number,
+): Promise<void> {
+  try {
+    await track.applyConstraints({
+      advanced: [{ zoom: value } as unknown as MediaTrackConstraintSet],
+    });
+    return;
+  } catch (advancedError) {
+    // Some implementations require the simple constraint form instead of
+    // `advanced` (or vice versa).
+    try {
+      await track.applyConstraints({
+        zoom: value,
+      } as unknown as MediaTrackConstraints);
+    } catch {
+      throw advancedError;
+    }
+  }
+}
+
 function toRect(rect: DOMRect): Rect {
   return {
     left: rect.left,
@@ -178,6 +538,7 @@ export function CameraCapture({
   const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [zoomInfo, setZoomInfo] = useState<CameraZoomInfo | null>(null);
 
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [frameSize, setFrameSize] = useState<{
@@ -214,6 +575,9 @@ export function CameraCapture({
 
   const streamRef = useRef<MediaStream | null>(null);
   const cameraRequestRef = useRef(0);
+  const zoomInfoRef = useRef<CameraZoomInfo | null>(null);
+  const hardwareZoomBusyRef = useRef(false);
+  const hardwareZoomTargetRef = useRef<number | null>(null);
   const fullCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameBlobRef = useRef<Blob | null>(null);
   const frameUrlRef = useRef<string | null>(null);
@@ -249,14 +613,82 @@ export function CameraCapture({
     streamRef.current = null;
     const video = videoRef.current;
     if (video) video.srcObject = null;
+    hardwareZoomTargetRef.current = null;
+    zoomInfoRef.current = null;
     setTorchOn(false);
     setTorchSupported(false);
+    setZoomInfo(null);
   }, []);
 
   const stopStream = useCallback(() => {
     cameraRequestRef.current++;
     releaseStream();
   }, [releaseStream]);
+
+  const configureTrackControls = useCallback(
+    (track: MediaStreamTrack | undefined, stream: MediaStream) => {
+      try {
+        const capabilities = track?.getCapabilities?.() as
+          | (MediaTrackCapabilities & {
+              torch?: boolean;
+              zoom?: { min?: number; max?: number; step?: number };
+            })
+          | undefined;
+        setTorchSupported(Boolean(capabilities?.torch));
+
+        const range = getZoomRange(track);
+        if (range) {
+          const { min, max, step } = range;
+          // Start at the widest supported zoom so the camera captures the
+          // maximum field of view (wide-angle lens when exposed by the track).
+          const initial = snapZoomValue(min, min, max, step);
+          const info: CameraZoomInfo = {
+            mode: "hardware",
+            min,
+            max,
+            step,
+            value: initial,
+          };
+          zoomInfoRef.current = info;
+          setZoomInfo(info);
+
+          const settings = track?.getSettings?.() as
+            | { zoom?: number }
+            | undefined;
+          if (
+            track &&
+            (typeof settings?.zoom !== "number" ||
+              Math.abs(settings.zoom - initial) > 0.01)
+          ) {
+            void applyTrackZoom(track, initial).catch((error) => {
+              console.warn(
+                "No se pudo usar el zoom nativo; usando zoom digital:",
+                error,
+              );
+              if (
+                streamRef.current === stream &&
+                zoomInfoRef.current === info
+              ) {
+                const fallback = makeSoftwareZoomInfo(SOFTWARE_ZOOM_MIN);
+                zoomInfoRef.current = fallback;
+                setZoomInfo(fallback);
+              }
+            });
+          }
+        } else {
+          const info = makeSoftwareZoomInfo(SOFTWARE_ZOOM_MIN);
+          zoomInfoRef.current = info;
+          setZoomInfo(info);
+        }
+      } catch {
+        setTorchSupported(false);
+        const info = makeSoftwareZoomInfo(SOFTWARE_ZOOM_MIN);
+        zoomInfoRef.current = info;
+        setZoomInfo(info);
+      }
+    },
+    [],
+  );
 
   const startCamera = useCallback(
     async (mode: FacingMode) => {
@@ -274,57 +706,188 @@ export function CameraCapture({
         return;
       }
 
-      let stream: MediaStream;
+      const isCancelled = () =>
+        !aliveRef.current ||
+        requestId !== cameraRequestRef.current ||
+        phase !== "capture";
+      const stopTracks = (target: MediaStream) => {
+        for (const track of target.getTracks()) track.stop();
+      };
+
+      let stream: MediaStream | null = null;
       try {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: {
-              facingMode: { ideal: mode },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
-          });
-        } catch (error) {
-          const name =
-            typeof error === "object" && error && "name" in error
-              ? String((error as { name: unknown }).name)
-              : "";
-          if (
-            name === "OverconstrainedError" ||
-            name === "ConstraintNotSatisfiedError" ||
-            name === "NotFoundError"
-          ) {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: false,
-              video: true,
+        const storedPreference =
+          mode === "environment" ? readCameraPreference() : null;
+        if (storedPreference?.deviceId) {
+          try {
+            stream = await requestCameraStream(mode, {
+              exactDeviceId: storedPreference.deviceId,
             });
-          } else {
-            throw error;
+          } catch (error) {
+            const name = cameraErrorName(error);
+            if (
+              name === "NotAllowedError" ||
+              name === "PermissionDeniedError"
+            ) {
+              throw error;
+            }
+            clearCameraPreference();
           }
         }
-      } catch (error) {
-        if (!aliveRef.current || requestId !== cameraRequestRef.current) {
-          return;
+        if (!stream) {
+          stream = await requestCameraStream(mode);
         }
+      } catch (error) {
+        if (isCancelled()) return;
         setCamState("error");
         setCamError(errorMessageForCameraError(error));
         return;
       }
 
-      if (
-        !aliveRef.current ||
-        requestId !== cameraRequestRef.current ||
-        phase !== "capture"
-      ) {
-        for (const track of stream.getTracks()) track.stop();
+      if (isCancelled()) {
+        stopTracks(stream);
+        return;
+      }
+      streamRef.current = stream;
+
+      let devices: MediaDeviceInfo[] = [];
+      try {
+        if (navigator.mediaDevices.enumerateDevices) {
+          devices = await navigator.mediaDevices.enumerateDevices();
+        }
+      } catch {
+        devices = [];
+      }
+      if (isCancelled()) {
+        stopTracks(stream);
+        streamRef.current = null;
         return;
       }
 
-      streamRef.current = stream;
+      const videoInputs = devices.filter(
+        (device) => device.kind === "videoinput",
+      );
+      setHasMultipleCameras(videoInputs.length > 1);
+
+      if (mode === "environment") {
+        const signature = makeDevicesSignature(devices);
+        let preference = readCameraPreference();
+        if (preference && preference.signature !== signature) {
+          clearCameraPreference();
+          preference = null;
+        }
+
+        const initialTrack = stream.getVideoTracks()[0];
+        const initialRange = getZoomRange(initialTrack);
+        const initialSettings = initialTrack?.getSettings?.() as
+          | { deviceId?: string }
+          | undefined;
+        const initialDeviceId = initialSettings?.deviceId ?? "";
+        const initialLabel =
+          videoInputs.find(
+            (device) => device.deviceId === initialDeviceId,
+          )?.label ?? "";
+        const alreadyWide =
+          initialRange !== null && initialRange.min < 0.99;
+        const rearCandidates = videoInputs.filter((device) => {
+          if (!device.deviceId) return false;
+          if (initialDeviceId && device.deviceId === initialDeviceId) {
+            return true;
+          }
+          const label = device.label || "";
+          if (looksLikeFrontCameraLabel(label)) return false;
+          return looksLikeRearCameraLabel(label);
+        });
+
+        if (!preference && !alreadyWide && rearCandidates.length > 1) {
+          const initialInfo: CameraLensInfo = {
+            deviceId: initialDeviceId,
+            label: initialLabel,
+            zoomMin: initialRange?.min ?? null,
+            zoomMax: initialRange?.max ?? null,
+            zoomStep: initialRange?.step ?? null,
+            wideLabel: looksLikeWideAngleLabel(initialLabel),
+          };
+
+          // Close the current camera before probing other physical lenses.
+          stopTracks(stream);
+          streamRef.current = null;
+          const probed: CameraLensInfo[] = [];
+          for (const device of rearCandidates) {
+            if (!device.deviceId || device.deviceId === initialDeviceId) {
+              continue;
+            }
+            if (isCancelled()) return;
+            const info = await probeCameraLens(device, mode);
+            if (info) probed.push(info);
+          }
+          if (isCancelled()) return;
+
+          const best = chooseBestRearLens(initialInfo, probed);
+          if (best.deviceId) {
+            writeCameraPreference({ deviceId: best.deviceId, signature });
+          }
+          console.info("[camera] rear lens discovery:", {
+            initial: initialInfo,
+            probed,
+            chosen: best,
+          });
+
+          let nextStream: MediaStream | null = null;
+          try {
+            if (best.deviceId) {
+              nextStream = await requestCameraStream(mode, {
+                exactDeviceId: best.deviceId,
+              });
+            }
+          } catch {
+            nextStream = null;
+          }
+          if (
+            !nextStream &&
+            initialDeviceId &&
+            best.deviceId !== initialDeviceId
+          ) {
+            try {
+              nextStream = await requestCameraStream(mode, {
+                exactDeviceId: initialDeviceId,
+              });
+            } catch {
+              nextStream = null;
+            }
+          }
+          if (!nextStream) {
+            try {
+              nextStream = await requestCameraStream(mode);
+            } catch (error) {
+              if (isCancelled()) return;
+              setCamState("error");
+              setCamError(errorMessageForCameraError(error));
+              return;
+            }
+          }
+          if (isCancelled()) {
+            stopTracks(nextStream);
+            return;
+          }
+          stream = nextStream;
+          streamRef.current = stream;
+        } else if (
+          !preference &&
+          !alreadyWide &&
+          rearCandidates.length <= 1 &&
+          initialDeviceId
+        ) {
+          // Remember this device set as checked so subsequent starts can open
+          // the selected camera directly.
+          writeCameraPreference({ deviceId: initialDeviceId, signature });
+        }
+      }
+
       const video = videoRef.current;
       if (!video) {
-        releaseStream();
+        stopTracks(stream);
+        streamRef.current = null;
         return;
       }
       video.srcObject = stream;
@@ -334,31 +897,15 @@ export function CameraCapture({
         // iOS sometimes rejects play() until metadata is available; the
         // `autoPlay`/`playsInline` attributes usually take over.
       }
-      if (!aliveRef.current || requestId !== cameraRequestRef.current) {
+      if (isCancelled()) {
+        stopTracks(stream);
         return;
       }
 
-      try {
-        const track = stream.getVideoTracks()[0];
-        const capabilities = track?.getCapabilities?.() as
-          | (MediaTrackCapabilities & { torch?: boolean })
-          | undefined;
-        setTorchSupported(Boolean(capabilities?.torch));
-
-        if (navigator.mediaDevices.enumerateDevices) {
-          const devices = await navigator.mediaDevices.enumerateDevices();
-          const cameras = devices.filter((d) => d.kind === "videoinput");
-          setHasMultipleCameras(cameras.length > 1);
-        }
-      } catch {
-        // Capabilities/enumeration are best-effort.
-      }
-
-      if (aliveRef.current && requestId === cameraRequestRef.current) {
-        setCamState("live");
-      }
+      configureTrackControls(stream.getVideoTracks()[0], stream);
+      setCamState("live");
     },
-    [phase, releaseStream],
+    [configureTrackControls, phase, releaseStream],
   );
 
   const installFrame = useCallback(
@@ -554,7 +1101,11 @@ export function CameraCapture({
     captureBusyRef.current = true;
     setCapturing(true);
     try {
-      const canvas = captureVideoFrame(video);
+      const softwareZoom =
+        zoomInfoRef.current?.mode === "software"
+          ? zoomInfoRef.current.value
+          : 1;
+      const canvas = captureVideoFrame(video, softwareZoom);
       const guide = toRect(guideEl.getBoundingClientRect());
       const container = toRect(stageEl.getBoundingClientRect());
       const cropRect = normalizedCropFromCoverVideo(
@@ -598,6 +1149,83 @@ export function CameraCapture({
       if (aliveRef.current) setCapturing(false);
     }
   }, [camState, installFrame, runOcr, stopStream]);
+
+  const applyCameraZoom = useCallback((rawValue: number) => {
+    const info = zoomInfoRef.current;
+    if (!info || !Number.isFinite(rawValue)) return;
+
+    const value = snapZoomValue(rawValue, info.min, info.max, info.step);
+    if (value === info.value) return;
+
+    const next: CameraZoomInfo = { ...info, value };
+    zoomInfoRef.current = next;
+    setZoomInfo(next);
+
+    if (info.mode === "software") return;
+
+    hardwareZoomTargetRef.current = value;
+    if (hardwareZoomBusyRef.current) return;
+    hardwareZoomBusyRef.current = true;
+
+    void (async () => {
+      try {
+        while (hardwareZoomTargetRef.current !== null) {
+          const target = hardwareZoomTargetRef.current;
+          hardwareZoomTargetRef.current = null;
+
+          const current = zoomInfoRef.current;
+          if (!current || current.mode !== "hardware") break;
+          const track = streamRef.current?.getVideoTracks()[0];
+          if (!track) break;
+
+          const snappedTarget = snapZoomValue(
+            target,
+            current.min,
+            current.max,
+            current.step,
+          );
+
+          try {
+            await applyTrackZoom(track, snappedTarget);
+          } catch (error) {
+            console.warn(
+              "No se pudo aplicar el zoom nativo; usando zoom digital:",
+              error,
+            );
+            hardwareZoomTargetRef.current = null;
+            const latest = zoomInfoRef.current;
+            if (
+              streamRef.current?.getVideoTracks()[0] === track &&
+              latest &&
+              latest.mode === "hardware"
+            ) {
+              const fallback = makeSoftwareZoomInfo(latest.value);
+              zoomInfoRef.current = fallback;
+              setZoomInfo(fallback);
+            }
+            break;
+          }
+        }
+      } finally {
+        hardwareZoomBusyRef.current = false;
+      }
+    })();
+  }, []);
+
+  const adjustCameraZoom = useCallback(
+    (direction: 1 | -1) => {
+      const info = zoomInfoRef.current;
+      if (!info) return;
+      const safeStep =
+        Number.isFinite(info.step) && info.step > 0 ? info.step : 0.1;
+      const step =
+        info.mode === "hardware"
+          ? Math.ceil(0.25 / safeStep) * safeStep
+          : SOFTWARE_ZOOM_STEP;
+      applyCameraZoom(info.value + direction * step);
+    },
+    [applyCameraZoom],
+  );
 
   const handleAlignConfirm = useCallback(async () => {
     const full = fullCanvasRef.current;
@@ -878,6 +1506,9 @@ export function CameraCapture({
     Math.min(100, Math.round(progress.progress * 100)),
   );
 
+  const softwareZoom =
+    zoomInfo?.mode === "software" ? zoomInfo.value : 1;
+
   const renderCapture = () => (
     <div
       className={`camera-stage ${camState === "error" ? "is-error" : ""}`}
@@ -886,6 +1517,11 @@ export function CameraCapture({
       <video
         ref={videoRef}
         className={`camera-video ${camState === "starting" ? "is-starting" : ""}`}
+        style={
+          softwareZoom > 1
+            ? { transform: `scale(${softwareZoom})` }
+            : undefined
+        }
         playsInline
         muted
         autoPlay
@@ -962,6 +1598,55 @@ export function CameraCapture({
           )}
         </div>
       </div>
+
+      {camState === "live" && zoomInfo && (
+        <div
+          className="camera-zoom-controls"
+          role="group"
+          aria-label="Zoom de cámara"
+          title={
+            zoomInfo.mode === "hardware"
+              ? "Zoom nativo de cámara"
+              : "Zoom digital (recorte central)"
+          }
+        >
+          <button
+            type="button"
+            className="camera-zoom-btn"
+            onClick={() => adjustCameraZoom(-1)}
+            disabled={capturing || zoomInfo.value <= zoomInfo.min + 0.001}
+            aria-label="Alejar zoom"
+          >
+            <ZoomOut size={16} />
+          </button>
+          <input
+            type="range"
+            className="camera-zoom-slider"
+            min={zoomInfo.min}
+            max={zoomInfo.max}
+            step={zoomInfo.step}
+            value={zoomInfo.value}
+            onChange={(event) =>
+              applyCameraZoom(Number(event.target.value))
+            }
+            disabled={capturing}
+            aria-label="Nivel de zoom"
+            aria-valuetext={`${formatZoomLabel(zoomInfo.value)} ${zoomInfo.mode === "hardware" ? "nativo" : "digital"}`}
+          />
+          <button
+            type="button"
+            className="camera-zoom-btn"
+            onClick={() => adjustCameraZoom(1)}
+            disabled={capturing || zoomInfo.value >= zoomInfo.max - 0.001}
+            aria-label="Acercar zoom"
+          >
+            <ZoomIn size={16} />
+          </button>
+          <span className="camera-zoom-value" aria-live="polite">
+            {formatZoomLabel(zoomInfo.value)}
+          </span>
+        </div>
+      )}
 
       {camState !== "error" && (
         <div className="camera-bottombar">

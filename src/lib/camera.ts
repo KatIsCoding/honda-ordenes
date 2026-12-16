@@ -161,24 +161,53 @@ export function canvasToJpegBlob(
   return canvasToBlob(canvas, "image/jpeg", quality);
 }
 
-/** Draws a video frame into a canvas, downscaled to MAX_PHOTO_DIMENSION. */
-export function captureVideoFrame(video: HTMLVideoElement): HTMLCanvasElement {
+/**
+ * Draws a video frame into a canvas, downscaled to MAX_PHOTO_DIMENSION.
+ * When `zoom` is greater than 1 (software fallback on devices without native
+ * camera zoom), only the central 1/zoom portion is captured, matching the
+ * zoomed preview.
+ */
+export function captureVideoFrame(
+  video: HTMLVideoElement,
+  zoom = 1,
+): HTMLCanvasElement {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) {
     throw new Error("La cámara aún no está lista.");
   }
 
-  const scale = Math.min(1, MAX_PHOTO_DIMENSION / Math.max(vw, vh));
-  const width = Math.max(1, Math.round(vw * scale));
-  const height = Math.max(1, Math.round(vh * scale));
+  const safeZoom = Number.isFinite(zoom) && zoom > 1 ? zoom : 1;
+  const sourceWidth = vw / safeZoom;
+  const sourceHeight = vh / safeZoom;
+  const sourceX = (vw - sourceWidth) / 2;
+  const sourceY = (vh - sourceHeight) / 2;
+
+  const scale = Math.min(
+    1,
+    MAX_PHOTO_DIMENSION / Math.max(sourceWidth, sourceHeight),
+  );
+  const width = Math.max(1, Math.round(sourceWidth * scale));
+  const height = Math.max(1, Math.round(sourceHeight * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("No se pudo procesar la imagen.");
-  ctx.drawImage(video, 0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(
+    video,
+    sourceX,
+    sourceY,
+    sourceWidth,
+    sourceHeight,
+    0,
+    0,
+    width,
+    height,
+  );
   return canvas;
 }
 

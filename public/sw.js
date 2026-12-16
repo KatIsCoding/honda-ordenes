@@ -6,7 +6,7 @@
  * - API requests: network only.
  */
 
-const CACHE_VERSION = "honda-ordenes-v12";
+const CACHE_VERSION = "honda-ordenes-v13";
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const ASSET_CACHE = `${CACHE_VERSION}-assets`;
 

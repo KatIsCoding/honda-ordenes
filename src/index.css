@@ -2031,6 +2031,8 @@ body::after {
   object-fit: cover;
   background: #000;
   display: block;
+  transform-origin: 50% 50%;
+  transition: transform 0.08s ease-out;
 }
 
 .camera-video.is-starting {
@@ -2273,6 +2275,77 @@ body::after {
   background: var(--amber);
   color: var(--ink);
   border-color: transparent;
+}
+
+.camera-zoom-controls {
+  position: absolute;
+  left: 50%;
+  bottom: calc(128px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(12, 10, 9, 0.62);
+  color: #fff;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.camera-zoom-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 0.15s,
+    opacity 0.15s;
+}
+
+.camera-zoom-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.camera-zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.camera-zoom-slider {
+  width: min(34vw, 140px);
+  min-width: 90px;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--amber-light);
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.camera-zoom-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.camera-zoom-value {
+  min-width: 42px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  white-space: nowrap;
 }
 
 .camera-bottombar {
